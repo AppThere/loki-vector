@@ -32,14 +32,17 @@ fn fill_gradient(s: &Session, id: NodeId) -> GradientPaint {
 
 #[test]
 fn new_gradient_defaults_follow_the_cmyk_document_mode() {
-    for kind in ["linear", "radial", "conic", "freeform"] {
+    for kind in ["linear", "radial", "conic", "diamond", "freeform"] {
         let mut s = Session::new();
         s.execute("file.new", &json!({"width":200,"height":200,"colorMode":"cmyk"})).unwrap();
         let id = rect(&mut s, 10.0, 10.0, 100.0, 100.0);
         s.execute("paint.editGradient", &json!({"kind":kind})).unwrap();
         let g = fill_gradient(&s, id);
+        assert!(g.gradient.stops.len() >= 2, "{kind}: {:?}", g.gradient.stops);
         assert!(g.gradient.stops.iter().all(|stop| matches!(stop.color, Color::Cmyk { .. })), "{kind}: {:?}", g.gradient.stops);
+        assert_eq!(g.freeform.is_some(), kind == "freeform", "{kind}");
         if let Some(freeform) = g.freeform {
+            assert!(!freeform.points.is_empty());
             assert!(freeform.points.iter().all(|point| matches!(point.color, Color::Cmyk { .. })), "freeform points must use the same color model");
         }
     }
@@ -52,6 +55,7 @@ fn editing_an_explicit_rgb_gradient_in_cmyk_keeps_its_color_model() {
     let id = rect(&mut s, 10.0, 10.0, 100.0, 100.0);
     s.execute("paint.editGradient", &json!({"kind":"linear","keepModel":true})).unwrap();
     let before = fill_gradient(&s, id).gradient.stops;
+    assert_eq!(before.len(), 2, "{before:?}");
     assert!(before.iter().all(|stop| matches!(stop.color, Color::Rgb { .. })));
     s.execute("paint.editGradient", &json!({"angle":45})).unwrap();
     assert_eq!(fill_gradient(&s, id).gradient.stops, before);
@@ -67,6 +71,7 @@ fn drawing_a_new_gradient_vector_uses_cmyk_default_stops() {
         let appearance = &node(&s, id).appearance;
         let paint = if stroke { appearance.stroke_paint() } else { appearance.fill_paint() };
         let Paint::Gradient(g) = paint else { panic!("not a gradient") };
+        assert_eq!(g.gradient.stops.len(), 2, "stroke={stroke}: {:?}", g.gradient.stops);
         assert!(g.gradient.stops.iter().all(|stop| matches!(stop.color, Color::Cmyk { .. })), "stroke={stroke}: {:?}", g.gradient.stops);
     }
 }
@@ -219,9 +224,10 @@ fn rotate_reflect_and_scale_carry_unplaced_gradients() {
     s.execute("object.rotate", &json!({"angle": 90})).unwrap();
     let g = fill_geom(&s, id);
     assert!((g.end.x - g.start.x).abs() < 1e-9 && (g.length() - 100.0).abs() < 1e-9, "vertical after a 90° turn: {g:?}");
-    s.execute("object.reflect", &json!({"axis": "horizontal"})).unwrap();
+    s.execute("object.reflect", &json!({"axis": "horizontal", "basis": "page"})).unwrap();
     let r = fill_geom(&s, id);
-    // The vertical vector is centred on the object, so the reflection swaps its ends.
+    // The vertical vector is centred on the object, so the reflection across the page's
+    // horizontal axis swaps its ends.
     assert!(r.start.distance(g.end) < 1e-9 && r.end.distance(g.start) < 1e-9, "{g:?} → {r:?}");
 
     // A circle's radial gradient becomes an ellipse under a non-uniform scale.
@@ -367,6 +373,211 @@ fn select_stop_is_validated_and_shared() {
     assert!(s.execute("gradient.selectStop", &json!({"index": 0})).is_err());
 }
 
+/// A rectangle filled with white, gray and black stops at 0, 50 and 100 %, stop 0 selected, and an interaction whose
+/// preview moves the white stop to 75 %, past the gray one, which `paint.editGradient` sorts to index 1.
+fn previewing_a_moved_stop() -> Session {
+    let mut s = session();
+    rect(&mut s, 10.0, 10.0, 100.0, 100.0);
+    let stops = json!([{"offset": 0, "color": "#ffffff"}, {"offset": 0.5, "color": "#808080"}, {"offset": 1, "color": "#000000"}]);
+    s.execute("paint.setFill", &json!({"gradient": {"stops": stops}})).unwrap();
+    s.execute("gradient.selectStop", &json!({"index": 0})).unwrap();
+    s.begin_interaction("Gradient").unwrap();
+    let moved = json!([{"offset": 0.5, "color": "#808080"}, {"offset": 0.75, "color": "#ffffff"}, {"offset": 1, "color": "#000000"}]);
+    s.preview("paint.editGradient", &json!({"stroke": false, "stops": moved})).unwrap();
+    s
+}
+
+/// A stop shown during a preview is found at its new index after a later preview of the same interaction adds a stop
+/// before it, and no stop is shown once a later preview changes it, rather than the stop now at its index.
+#[test]
+fn a_previewed_stop_follows_a_later_preview() {
+    let mut s = previewing_a_moved_stop();
+    assert!(s.preview_stop(Some(1)));
+    let added = json!([
+        {"offset": 0.25, "color": "#ff0000"}, {"offset": 0.5, "color": "#808080"}, {"offset": 0.75, "color": "#ffffff"},
+        {"offset": 1, "color": "#000000"},
+    ]);
+    s.preview("paint.editGradient", &json!({"stroke": false, "stops": added})).unwrap();
+    assert_eq!(s.shown_stop(), Some(2), "the white stop is shown where the later preview put it");
+    let back = json!([{"offset": 0, "color": "#ffffff"}, {"offset": 0.5, "color": "#808080"}, {"offset": 1, "color": "#000000"}]);
+    s.preview("paint.editGradient", &json!({"stroke": false, "stops": back})).unwrap();
+    assert_eq!(s.shown_stop(), None, "the gray stop now at index 1 is not shown");
+}
+
+/// A later preview that changes the shown stop itself loses it, as the Gradient panel's Location gesture loses it: no
+/// stop is shown, and the selected stop stays as it was.
+#[test]
+fn a_previewed_stop_changed_by_a_later_preview_is_not_shown() {
+    let mut s = previewing_a_moved_stop();
+    assert!(s.preview_stop(Some(1)));
+    let recolored = json!([{"offset": 0.5, "color": "#808080"}, {"offset": 0.75, "color": "#ff0000"}, {"offset": 1, "color": "#000000"}]);
+    s.preview("paint.editGradient", &json!({"stroke": false, "stops": recolored})).unwrap();
+    assert_eq!(s.shown_stop(), None, "the recolored stop is lost");
+    assert_eq!(s.selected_stop(), Some(0), "the selected stop stays as it was");
+}
+
+/// A stop shown among stops equal to it is not found again once a later preview changes the stops: its twin is not
+/// shown in its place.
+#[test]
+fn a_previewed_stop_with_a_twin_is_not_passed_to_the_twin() {
+    let mut s = previewing_a_moved_stop();
+    let twins = json!([{"offset": 0.5, "color": "#808080"}, {"offset": 0.5, "color": "#808080"}, {"offset": 1, "color": "#000000"}]);
+    s.preview("paint.editGradient", &json!({"stroke": false, "stops": twins})).unwrap();
+    assert!(s.preview_stop(Some(1)));
+    assert_eq!(s.shown_stop(), Some(1), "shown among the stops it was shown among");
+    let recolored = json!([{"offset": 0.5, "color": "#808080"}, {"offset": 0.5, "color": "#ff0000"}, {"offset": 1, "color": "#000000"}]);
+    s.preview("paint.editGradient", &json!({"stroke": false, "stops": recolored})).unwrap();
+    assert_eq!(s.shown_stop(), None, "the twin left at index 0 is not shown");
+}
+
+/// A stop shown as selected during a preview is the stop the Color panel and the Gradient tool act on until the
+/// interaction ends, and the selected stop stays as it was: a cancel shows the stop selected before the interaction.
+/// A preview that shows no stop shows none until then.
+#[test]
+fn a_previewed_stop_is_shown_until_the_interaction_ends() {
+    let mut s = previewing_a_moved_stop();
+    assert!(s.preview_stop(Some(1)), "the preview's stop is shown");
+    assert_eq!((s.shown_stop(), s.selected_stop()), (Some(1), Some(0)), "shown during the preview");
+    s.cancel_interaction().unwrap();
+    assert_eq!((s.shown_stop(), s.selected_stop()), (Some(0), Some(0)), "a cancel shows the stop selected before");
+
+    let mut s = previewing_a_moved_stop();
+    assert!(s.preview_stop(Some(1)));
+    s.commit_interaction().unwrap();
+    assert_eq!((s.shown_stop(), s.selected_stop()), (Some(0), Some(0)), "the commit leaves the selection to the caller");
+
+    let mut s = previewing_a_moved_stop();
+    assert!(s.preview_stop(None));
+    assert_eq!((s.shown_stop(), s.selected_stop()), (None, Some(0)), "a preview that shows no stop");
+    s.cancel_interaction().unwrap();
+    assert_eq!(s.shown_stop(), Some(0), "the cancel shows the stop selected before");
+}
+
+/// A stop selected during the preview replaces the stop shown; a stop shown on another gradient is not shown on the
+/// one in front, and only an open interaction and an existing stop can be shown.
+#[test]
+fn a_previewed_stop_gives_way_to_a_selection_and_to_another_gradient() {
+    let mut s = previewing_a_moved_stop();
+    assert!(s.preview_stop(Some(1)));
+    s.execute("gradient.selectStop", &json!({"index": 2})).unwrap();
+    assert_eq!(s.shown_stop(), Some(2), "a stop selected during the preview is shown");
+
+    let mut s = previewing_a_moved_stop();
+    assert!(s.preview_stop(Some(1)));
+    s.execute("paint.toggleActive", &json!({})).unwrap();
+    assert!(!s.fill_active, "the stroke proxy is in front");
+    assert_eq!(s.shown_stop(), None, "the stroke shows no stop shown on the fill's gradient");
+
+    let mut s = previewing_a_moved_stop();
+    assert!(!s.preview_stop(Some(3)), "no stop 3");
+    assert_eq!(s.shown_stop(), Some(0));
+    s.commit_interaction().unwrap();
+    assert!(!s.preview_stop(Some(1)), "no interaction");
+    assert_eq!(s.shown_stop(), Some(0));
+}
+
+#[test]
+fn a_previewed_stop_gives_way_to_a_selection_outside_a_tool_interaction() {
+    let mut s = previewing_a_moved_stop();
+    s.active_mut().unwrap().interaction.as_mut().unwrap().tool = true;
+    assert!(s.preview_stop(Some(1)));
+    s.execute("gradient.selectStop", &json!({"index": 2})).unwrap();
+    assert!(s.in_interaction(), "the tool interaction stays open");
+    assert!(s.active().unwrap().interaction.as_ref().unwrap().by_tool());
+    assert_eq!(s.shown_stop(), Some(2), "the selected stop is shown after the tool interaction is put back");
+    assert_eq!(s.selected_stop(), Some(2));
+    assert!(!s.previews_stop(), "the explicit selection clears the preview's stop choice");
+}
+
+/// `color.contrast` measures the stop a preview shows as selected: the white stop the preview moved to index 1, not
+/// the gray stop now at the selected stop's index.
+#[test]
+fn color_contrast_measures_the_stop_a_preview_shows() {
+    let mut s = previewing_a_moved_stop();
+    assert!(s.preview_stop(Some(1)));
+    let r = s.execute("color.contrast", &json!({})).unwrap();
+    assert_eq!(r["against"], "#ffffff", "{r}");
+    assert!((r["ratio"].as_f64().unwrap() - 1.0).abs() < 1e-3, "the white stop against the white artboard: {r}");
+}
+
+/// An Eyedropper pick armed for a stop of the gradient the Shape Builder paints with samples into the stop a preview
+/// shows as selected, and while a preview shows no stop the pick has no stop to sample into.
+#[test]
+fn an_armed_stop_pick_samples_into_the_stop_a_preview_shows() {
+    let mut s = session();
+    rect(&mut s, 10.0, 10.0, 100.0, 100.0);
+    s.execute("paint.setFill", &json!({"color": "#00ff00"})).unwrap();
+    let source = s.paint.fill.clone();
+    rect(&mut s, 150.0, 10.0, 100.0, 100.0);
+    s.execute("paint.setFill", &json!({"color": "#ff0000"})).unwrap();
+    let v = crate::ViewInfo::default();
+    s.select_tool("shapeBuilder", v).unwrap();
+    s.execute("paint.editGradient", &json!({"stroke": false, "kind": "linear"})).unwrap();
+    let stops = json!([{"offset": 0, "color": "#ffffff"}, {"offset": 0.5, "color": "#808080"}, {"offset": 1, "color": "#000000"}]);
+    s.execute("paint.editGradient", &json!({"stroke": false, "stops": stops})).unwrap();
+    s.execute("gradient.selectStop", &json!({"index": 0})).unwrap();
+    s.select_tool("eyedropper", v).unwrap();
+    s.set_tool_option("stop", &json!("shapeBuilder"));
+    assert!(s.stop_pick.is_some(), "the pick is armed for the tool's stop");
+    let pick = |s: &mut Session| s.with_tool_cx(v, |_, cx| (cx.gradient_stop, cx.tool_paints));
+    s.begin_interaction("Gradient").unwrap();
+    assert!(s.preview_stop(Some(2)));
+    assert_eq!(pick(&mut s), (Some(2), true), "the stop the preview shows");
+    let Paint::Gradient(g) = &s.paint.fill else { panic!("the tool's fill is not a gradient") };
+    let before = g.gradient.stops.clone();
+    for kind in [PointerKind::Down, PointerKind::Up] {
+        s.pointer(&PointerEvent::new(kind, 50.0, 50.0), v).unwrap();
+        assert!(s.in_interaction(), "the click keeps the panel interaction open");
+    }
+    let Paint::Gradient(g) = &s.paint.fill else { panic!("the tool's fill is not a gradient") };
+    assert_eq!(Paint::solid(g.gradient.stops[2].color), source, "the previewed stop takes the source color");
+    assert_eq!(g.gradient.stops[0], before[0], "the selected stop keeps its color");
+    let sampled = g.gradient.stops.clone();
+    assert_eq!(s.tool_id(), "eyedropper", "the pick is still the Eyedropper's");
+    s.set_tool_option("stop", &json!("shapeBuilder"));
+    assert!(s.stop_pick.is_some(), "the pick is armed again for the tool's stop");
+    assert!(s.preview_stop(None));
+    assert_eq!(pick(&mut s), (None, true), "no stop while the preview shows none");
+    for kind in [PointerKind::Down, PointerKind::Up] {
+        s.pointer(&PointerEvent::new(kind, 175.0, 50.0), v).unwrap();
+        assert!(s.in_interaction(), "the click keeps the panel interaction open");
+    }
+    let Paint::Gradient(g) = &s.paint.fill else { panic!("the tool's fill is not a gradient") };
+    assert_eq!(g.gradient.stops, sampled, "a click with no previewed stop keeps every stop");
+    s.set_tool_option("stop", &json!("shapeBuilder"));
+    s.cancel_interaction().unwrap();
+    assert_eq!(pick(&mut s), (Some(0), true), "the selected stop after the cancel");
+}
+
+/// An Eyedropper pick armed for a stop of the Shape Builder's fill gradient has no stop to sample into once the
+/// active proxy shows the stroke's gradient, even while a preview shows a stop of that stroke gradient.
+#[test]
+fn an_armed_stop_pick_ignores_a_previewed_stop_of_another_gradient() {
+    let mut s = session();
+    rect(&mut s, 10.0, 10.0, 100.0, 100.0);
+    s.execute("paint.setFill", &json!({"color": "#00ff00"})).unwrap();
+    let v = crate::ViewInfo::default();
+    s.select_tool("shapeBuilder", v).unwrap();
+    let stops = json!([{"offset": 0, "color": "#ffffff"}, {"offset": 0.5, "color": "#808080"}, {"offset": 1, "color": "#000000"}]);
+    s.execute("paint.editGradient", &json!({"stroke": false, "kind": "linear"})).unwrap();
+    s.execute("paint.editGradient", &json!({"stroke": false, "stops": stops})).unwrap();
+    s.execute("paint.editGradient", &json!({"stroke": true, "kind": "linear"})).unwrap();
+    s.execute("paint.editGradient", &json!({"stroke": true, "stops": stops})).unwrap();
+    s.fill_active = true;
+    s.execute("gradient.selectStop", &json!({"index": 0})).unwrap();
+    s.select_tool("eyedropper", v).unwrap();
+    s.set_tool_option("stop", &json!("shapeBuilder"));
+    assert!(s.stop_pick.is_some(), "the pick is armed for the fill gradient's stop");
+    let armed = s.gradient_owner();
+    s.fill_active = false;
+    assert_ne!(s.gradient_owner(), armed, "the active proxy shows the stroke's gradient");
+    let pick = |s: &mut Session| s.with_tool_cx(v, |_, cx| (cx.gradient_stop, cx.tool_paints));
+    s.begin_interaction("Gradient").unwrap();
+    assert!(s.preview_stop(Some(1)));
+    assert_eq!(s.shown_stop(), Some(1), "the preview shows a stroke stop");
+    assert_eq!(pick(&mut s), (None, true), "the pick armed for the fill gradient has no stroke stop to sample into");
+}
+
 #[test]
 fn annotator_gestures_edit_the_gradient_as_single_undo_steps() {
     let (mut s, id) = annotated();
@@ -376,14 +587,15 @@ fn annotator_gestures_edit_the_gradient_as_single_undo_steps() {
     assert_eq!(stops.len(), 3);
     assert!((stops[1].offset - 0.3).abs() < 1e-6);
     assert_eq!(s.selected_stop(), Some(1));
-    // Dragging the end handle changes only the end, as one undo step.
+    // Dragging the end handle changes only the length (the end stays on the bar's line), as one
+    // undo step.
     let undo = s.doc().unwrap().history.undo.len();
     gesture(
         &mut s,
         &[(PointerKind::Down, 200.0, 150.0), (PointerKind::Drag, 210.0, 160.0), (PointerKind::Drag, 220.0, 170.0), (PointerKind::Up, 220.0, 170.0)],
     );
     let g = fill_geom(&s, id);
-    assert_eq!((g.start, g.end), (Point::new(100.0, 150.0), Point::new(220.0, 170.0)));
+    assert_eq!((g.start, g.end), (Point::new(100.0, 150.0), Point::new(220.0, 150.0)));
     assert_eq!(s.doc().unwrap().history.undo.len(), undo + 1);
     s.execute("edit.undo", &json!({})).unwrap();
     // The selected stop takes Delete ahead of edit.clear; the object stays.
@@ -511,7 +723,7 @@ fn an_outlined_stroke_leaves_dither_behind() {
 
 /// The Gradient panel's Method (Illustrator 30): `method` set and cleared through the gradient
 /// commands, on fills and strokes, kept by the params, swatches and a native save and load;
-/// anything but classic or perceptual is refused without editing.
+/// anything but the four method names is refused without editing.
 #[test]
 fn method_is_a_gradient_option_that_saves_and_loads() {
     use vectorcraft_color::GradientMethod;
@@ -548,7 +760,7 @@ fn method_is_a_gradient_option_that_saves_and_loads() {
     let before = node(&s, id).appearance.clone();
     for bad in [json!("smooth"), json!(1), json!(true)] {
         let e = s.execute("paint.editGradient", &json!({"method": bad})).unwrap_err().to_string();
-        assert!(e.contains("`method` must be classic or perceptual"), "{e}");
+        assert!(e.contains("`method` must be classic, perceptual, hue-clockwise or hue-counterclockwise"), "{e}");
         assert!(s.execute("paint.setFill", &json!({"gradient": {"method": bad}})).is_err());
     }
     assert_eq!(node(&s, id).appearance, before);
@@ -564,6 +776,76 @@ fn method_is_a_gradient_option_that_saves_and_loads() {
     s.execute("paint.setFill", &json!({"gradient": p})).unwrap();
     let back = fill_gradient(&s, id);
     assert!(back.gradient.dither && back.gradient.method == GradientMethod::Perceptual);
+}
+
+/// The hue methods: `method` hue-clockwise and hue-counterclockwise set through the gradient
+/// commands on fills and strokes, as one undo step, kept by the params, a swatch, a saved preset
+/// and a native save and load, and written with or without the hyphen.
+#[test]
+fn the_hue_methods_are_set_saved_and_loaded() {
+    use vectorcraft_color::GradientMethod;
+    let mut s = session();
+    let id = rect(&mut s, 0.0, 0.0, 100.0, 100.0);
+    let stops = json!([{"offset": 0, "color": "#ff0000"}, {"offset": 1, "color": "#0000ff"}]);
+    s.execute("paint.setFill", &json!({"gradient": {"stops": stops}})).unwrap();
+    for (name, method, middle) in
+        [("hue-clockwise", GradientMethod::HueClockwise, "#ff00ff"), ("hue-counterclockwise", GradientMethod::HueCounterclockwise, "#00ff00")]
+    {
+        let undo = s.doc().unwrap().history.undo.len();
+        s.execute("paint.editGradient", &json!({"method": name})).unwrap();
+        let g = fill_gradient(&s, id);
+        assert_eq!(g.gradient.method, method);
+        assert_eq!(g.gradient.stops.len(), 2, "{name}: the stops stay as they were");
+        assert_eq!(g.gradient.sample(0.5).0.to_hex(), middle, "{name}: halfway around the wheel");
+        assert_eq!(s.doc().unwrap().history.undo.len(), undo + 1, "{name}: one undo step");
+        // The params carry it, so a swatch, a preset and a copied paint keep it.
+        let p = vectorcraft_tools::params::gradient_params(&g);
+        assert_eq!(p["method"], json!(name));
+        let mut q = gradient_param(&g);
+        q["name"] = json!(format!("Wheel {name}"));
+        s.execute("swatch.new", &q).unwrap();
+        let Some(Paint::Gradient(sw)) = s.doc().unwrap().doc.swatch(&format!("Wheel {name}")).map(|w| w.paint.clone()) else {
+            panic!("a gradient swatch")
+        };
+        assert_eq!(sw.gradient.method, method, "{name}: the swatch");
+        s.execute("gradient.presets.save", &json!({"name": format!("Preset {name}")})).unwrap();
+        s.execute("paint.editGradient", &json!({"method": "classic"})).unwrap();
+        s.execute("gradient.presets.apply", &json!({"name": format!("Preset {name}")})).unwrap();
+        assert_eq!(fill_gradient(&s, id).gradient.method, method, "{name}: the preset");
+        // Saved and opened again.
+        let back = vectorcraft_format::load(&vectorcraft_format::save(&s.doc().unwrap().doc, false)).unwrap();
+        let Paint::Gradient(saved) = back.node(id).unwrap().appearance.fill_paint() else { panic!("a gradient fill") };
+        assert_eq!(saved.gradient.method, method, "{name}: the native file keeps the method");
+    }
+    // Strokes take it too, and the name reads without the hyphen and in any case.
+    for (name, method) in [("hue-clockwise", GradientMethod::HueClockwise), ("hue-counterclockwise", GradientMethod::HueCounterclockwise)] {
+        for written in [name.replace('-', " "), name.replace('-', "").to_uppercase()] {
+            s.execute("paint.setStroke", &json!({"gradient": {"method": "classic"}})).unwrap();
+            s.execute("paint.editGradient", &json!({"method": written, "stroke": true})).unwrap();
+            let Paint::Gradient(st) = node(&s, id).appearance.stroke_paint() else { panic!("a gradient stroke") };
+            assert_eq!(st.gradient.method, method, "{written}");
+        }
+    }
+    // Reverse gives the same ramp the other way round: the hue method turns with the stops, so
+    // the middle keeps its color, unless the edit names a method too.
+    s.execute("paint.editGradient", &json!({"method": "hue-clockwise", "stroke": false})).unwrap();
+    let before = fill_gradient(&s, id).gradient;
+    s.execute("paint.editGradient", &json!({"reverse": true, "stroke": false})).unwrap();
+    let after = fill_gradient(&s, id).gradient;
+    assert_eq!(after.method, GradientMethod::HueCounterclockwise);
+    assert_eq!((after.stops[0].color.to_hex(), after.stops[1].color.to_hex()), ("#0000ff".to_string(), "#ff0000".to_string()));
+    for t in [0.25, 0.5, 0.75] {
+        assert_eq!(after.sample(t).0.to_hex(), before.sample(1.0 - t).0.to_hex(), "reversed at {t}");
+    }
+    s.execute("paint.editGradient", &json!({"reverse": true, "method": "hue-counterclockwise", "stroke": false})).unwrap();
+    assert_eq!(fill_gradient(&s, id).gradient.method, GradientMethod::HueCounterclockwise, "a method in the edit wins");
+    // Half a name is refused, nothing changed.
+    let before = node(&s, id).appearance.clone();
+    for bad in ["hue", "clockwise", "hue-clock"] {
+        let e = s.execute("paint.editGradient", &json!({"method": bad})).unwrap_err().to_string();
+        assert!(e.contains("`method` must be classic, perceptual, hue-clockwise or hue-counterclockwise"), "{bad}: {e}");
+    }
+    assert_eq!(node(&s, id).appearance, before);
 }
 
 /// A conic gradient through `paint.setFill`, the Gradient panel's edits, transforms, the params
@@ -586,7 +868,7 @@ fn a_conic_gradient_is_set_edited_transformed_and_saved() {
         assert_eq!(fill_gradient(&s, id).gradient.kind, GradientKind::Conic, "{name}");
     }
     let e = s.execute("paint.editGradient", &json!({"kind": "spiral"})).unwrap_err().to_string();
-    assert!(e.contains("(linear, radial, conic, freeform)"), "{e}");
+    assert!(e.contains("(linear, radial, conic, diamond, freeform)"), "{e}");
     // Placed, an angle turns the vector about the center.
     s.execute("paint.setGradientGeom", &json!({"start": [200, 150], "end": [260, 150], "aspect": 50})).unwrap();
     s.execute("paint.editGradient", &json!({"angle": 90})).unwrap();
@@ -746,4 +1028,269 @@ fn making_a_gradient_conic_is_one_undo_step() {
     assert_eq!(s.doc().unwrap().history.undo.len(), steps + 1);
     s.execute("edit.undo", &json!({})).unwrap();
     assert_eq!(fill_gradient(&s, id), before);
+}
+
+/// A diamond gradient through `paint.setFill`, the Gradient panel's edits, transforms, the params
+/// agents and swatches read, and the native format.
+#[test]
+fn a_diamond_gradient_is_set_edited_transformed_and_saved() {
+    let mut s = session();
+    let id = rect(&mut s, 100.0, 100.0, 200.0, 100.0);
+    s.execute("paint.setFill", &json!({"gradient": {"kind": "diamond"}})).unwrap();
+    let g = fill_gradient(&s, id);
+    assert_eq!(g.gradient.kind, GradientKind::Diamond);
+    // Unplaced, it runs from the box's center out to a square whose edges pass through the box's
+    // corners.
+    let geom = g.resolve(node(&s, id).geometric_bounds().unwrap());
+    assert_eq!((geom.start, geom.end), (Point::new(200.0, 150.0), Point::new(350.0, 150.0)));
+    for (p, t) in [
+        (Point::new(300.0, 200.0), 1.0),
+        (Point::new(100.0, 100.0), 1.0),
+        (Point::new(250.0, 150.0), 1.0 / 3.0),
+        (Point::new(200.0, 175.0), 1.0 / 6.0),
+    ] {
+        assert!((geom.param_at(GradientKind::Diamond, p) - t).abs() < 1e-9, "{p:?}");
+    }
+    s.execute("paint.editGradient", &json!({"kind": "linear"})).unwrap();
+    s.execute("paint.editGradient", &json!({"kind": "DIAMOND"})).unwrap();
+    assert_eq!(fill_gradient(&s, id).gradient.kind, GradientKind::Diamond);
+    let e = s.execute("paint.editGradient", &json!({"kind": "spiral"})).unwrap_err().to_string();
+    assert!(e.contains("(linear, radial, conic, diamond, freeform)"), "{e}");
+    // Placed, an angle turns the vector about the center.
+    s.execute("paint.setGradientGeom", &json!({"start": [200, 150], "end": [260, 150], "aspect": 50})).unwrap();
+    s.execute("paint.editGradient", &json!({"angle": 90})).unwrap();
+    let g = fill_geom(&s, id);
+    assert!(g.start.distance(Point::new(200.0, 150.0)) < 1e-9 && g.end.distance(Point::new(200.0, 90.0)) < 1e-9, "{g:?}");
+    // A reflection keeps each point's color.
+    let p = Point::new(230.0, 170.0);
+    let before = g.param_at(GradientKind::Diamond, p);
+    s.execute("object.reflect", &json!({"axis": "vertical"})).unwrap();
+    let m = fill_geom(&s, id);
+    assert!(m.aspect > 0.0, "{m:?}");
+    assert!((m.param_at(GradientKind::Diamond, Point::new(170.0, 170.0)) - before).abs() < 1e-9);
+    // A rotation carries it along.
+    let before = m.param_at(GradientKind::Diamond, p);
+    s.execute("object.rotate", &json!({"angle": 30, "origin": [200, 150]})).unwrap();
+    let r = vectorcraft_geom::Affine::rotate_about(-30f64.to_radians(), Point::new(200.0, 150.0));
+    let after = fill_geom(&s, id).param_at(GradientKind::Diamond, r * p);
+    assert!((after - before).abs() < 1e-9, "{before} vs {after}");
+    // The params give it back, and the native format keeps it.
+    s.execute("paint.editGradient", &json!({"aspect": 60})).unwrap();
+    let want = fill_gradient(&s, id);
+    let params = vectorcraft_tools::params::gradient_params(&want);
+    assert_eq!((params["kind"].as_str(), params["aspect"].as_f64()), (Some("diamond"), Some(60.0)));
+    s.execute("paint.setFill", &json!({"gradient": {"kind": "linear"}})).unwrap();
+    s.execute("paint.setFill", &json!({ "gradient": params })).unwrap();
+    let got = fill_gradient(&s, id);
+    assert_eq!((&got.gradient, got.geom), (&want.gradient, want.geom));
+    let back = vectorcraft_format::load(&vectorcraft_format::save(&s.doc().unwrap().doc, false)).unwrap();
+    let Paint::Gradient(g) = back.node(id).unwrap().appearance.fill_paint() else { panic!("the gradient is lost") };
+    assert_eq!((g.gradient.kind, g.geom), (GradientKind::Diamond, want.geom));
+}
+
+/// A diamond refuses a negative aspect and a focal point, from every command that gives one, and
+/// the gradient stays as it was; a null focal point is allowed.
+#[test]
+fn a_diamond_refuses_a_negative_aspect_and_a_focal_point() {
+    let mut s = session();
+    let id = rect(&mut s, 100.0, 100.0, 200.0, 100.0);
+    s.execute("paint.setFill", &json!({"gradient": {"kind": "diamond", "start": [200, 150], "end": [260, 150], "aspect": 50}})).unwrap();
+    let before = fill_gradient(&s, id);
+    for p in [
+        json!({"gradient": {"kind": "diamond", "aspect": -50}}),
+        json!({"gradient": {"kind": "diamond", "start": [0, 0], "end": [10, 0], "aspect": -50}}),
+    ] {
+        assert!(s.execute("paint.setFill", &p).unwrap_err().to_string().contains("aspect"), "{p}");
+    }
+    assert!(s.execute("paint.editGradient", &json!({"aspect": -50})).is_err());
+    assert!(s.execute("paint.setGradientGeom", &json!({"aspect": -50})).is_err());
+    assert!(s.execute("paint.editGradient", &json!({"kind": "radial", "aspect": -50})).is_err());
+    let e = s.execute("paint.setFill", &json!({"gradient": {"kind": "diamond", "start": [200, 150], "end": [260, 150], "focal": [210, 150]}}));
+    assert!(e.unwrap_err().to_string().contains("focal"));
+    assert!(s.execute("paint.setGradientGeom", &json!({"focal": [210, 150]})).unwrap_err().to_string().contains("focal"));
+    assert_eq!(fill_gradient(&s, id), before);
+    s.execute("paint.setFill", &json!({"gradient": {"kind": "diamond", "start": [200, 150], "end": [260, 150], "focal": null}})).unwrap();
+    assert_eq!(fill_gradient(&s, id).geom.unwrap().focal, None);
+}
+
+/// A free distort that is not affine moves a diamond by the warp near its center, as it moves a
+/// radial gradient.
+#[test]
+fn a_warp_moves_a_diamond_by_its_center() {
+    let warped = |kind: &str| {
+        let mut s = session();
+        let id = rect(&mut s, 0.0, 0.0, 100.0, 100.0);
+        s.execute("paint.setFill", &json!({"gradient": {"kind": kind, "start": [20, 30], "end": [90, 30], "aspect": 60}})).unwrap();
+        s.execute("object.distort", &json!({"corners": [[0, 0], [100, 0], [140, 130], [-20, 100]]})).unwrap();
+        fill_geom(&s, id)
+    };
+    let (diamond, radial) = (warped("diamond"), warped("radial"));
+    assert!(diamond.start.distance(radial.start) < 1e-9, "{diamond:?} vs {radial:?}");
+}
+
+/// Saved as `.ai`, as PDF with its editing data and as SVG with its editing data, then opened, a
+/// turned, squashed diamond comes back as it was.
+#[test]
+fn a_diamond_survives_saving_as_ai_pdf_and_svg() {
+    let mut s = session();
+    let id = rect(&mut s, 100.0, 100.0, 200.0, 100.0);
+    s.execute("paint.setFill", &json!({"gradient": {"kind": "diamond", "start": [180, 140], "end": [240, 110], "aspect": 60}})).unwrap();
+    let want = fill_gradient(&s, id);
+    for format in ["ai", "pdf", "svg"] {
+        let r = s.execute("file.saveCopy", &json!({"format": format, "preserveEditing": true})).unwrap();
+        let mut back = session();
+        back.execute("document.open", &json!({"name": format!("t.{format}"), "dataBase64": r["dataBase64"]})).unwrap();
+        let mut found = None;
+        back.doc().unwrap().doc.walk(|n| {
+            if let (None, Paint::Gradient(g)) = (&found, n.appearance.fill_paint()) {
+                found = Some(*g.clone());
+            }
+        });
+        let got = found.unwrap_or_else(|| panic!("{format}: the gradient is lost"));
+        assert_eq!((got.gradient.kind, got.geom), (GradientKind::Diamond, want.geom), "{format}");
+    }
+}
+
+/// Turning a gradient diamond is one undo step, and undoing it gives the gradient back as it was.
+#[test]
+fn making_a_gradient_diamond_is_one_undo_step() {
+    let mut s = session();
+    let id = rect(&mut s, 0.0, 0.0, 100.0, 100.0);
+    s.execute("paint.setFill", &json!({"gradient": {"kind": "radial"}})).unwrap();
+    let (before, steps) = (fill_gradient(&s, id), s.doc().unwrap().history.undo.len());
+    s.execute("paint.editGradient", &json!({"kind": "diamond", "angle": 45})).unwrap();
+    assert_eq!(s.doc().unwrap().history.undo.len(), steps + 1);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(fill_gradient(&s, id), before);
+}
+
+/// `paint.setFill` and `paint.editGradient` take a spread and a count for each kind of gradient
+/// that has ends; the params give them back, the native format keeps them, and a change is one
+/// undo step while an edit that changes nothing records none.
+#[test]
+fn a_gradient_takes_a_spread_and_a_count() {
+    use vectorcraft_color::GradientSpread;
+    let mut s = session();
+    let id = rect(&mut s, 100.0, 100.0, 200.0, 100.0);
+    for kind in ["linear", "radial", "conic", "diamond"] {
+        s.execute("paint.setFill", &json!({"gradient": {"kind": kind, "spread": "Reflect", "repeats": 4}})).unwrap();
+        let g = fill_gradient(&s, id);
+        assert_eq!((g.gradient.spread, g.gradient.repeats), (GradientSpread::Reflect, 4), "{kind}");
+        let params = vectorcraft_tools::params::gradient_params(&g);
+        assert_eq!((params["spread"].as_str(), params["repeats"].as_u64()), (Some("reflect"), Some(4)), "{kind}");
+        s.execute("paint.setFill", &json!({"gradient": {"kind": "linear"}})).unwrap();
+        assert_eq!(fill_gradient(&s, id).gradient.spread, GradientSpread::Pad, "a new gradient pads");
+        s.execute("paint.setFill", &json!({ "gradient": params })).unwrap();
+        assert_eq!(fill_gradient(&s, id).gradient, g.gradient, "{kind}");
+    }
+    let steps = s.doc().unwrap().history.undo.len();
+    s.execute("paint.editGradient", &json!({"spread": "repeat", "repeats": 2})).unwrap();
+    assert_eq!(s.doc().unwrap().history.undo.len(), steps + 1, "one step");
+    let g = fill_gradient(&s, id);
+    assert_eq!((g.gradient.spread, g.gradient.repeats), (GradientSpread::Repeat, 2));
+    s.execute("paint.editGradient", &json!({"spread": "repeat", "repeats": 2})).unwrap();
+    assert_eq!(s.doc().unwrap().history.undo.len(), steps + 1, "nothing changed: no step");
+    s.execute("paint.editGradient", &json!({"spread": "pad"})).unwrap();
+    assert_eq!(fill_gradient(&s, id).gradient.repeats, 2, "Pad keeps the count for later");
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(fill_gradient(&s, id), g);
+    let back = vectorcraft_format::load(&vectorcraft_format::save(&s.doc().unwrap().doc, false)).unwrap();
+    let Paint::Gradient(saved) = back.node(id).unwrap().appearance.fill_paint() else { panic!("the gradient is lost") };
+    assert_eq!((saved.gradient.spread, saved.gradient.repeats), (GradientSpread::Repeat, 2));
+    // The params of a gradient that pads give back the count it keeps.
+    s.execute("paint.editGradient", &json!({"spread": "pad"})).unwrap();
+    let params = vectorcraft_tools::params::gradient_params(&fill_gradient(&s, id));
+    s.execute("paint.setFill", &json!({"gradient": {"kind": "linear"}})).unwrap();
+    s.execute("paint.setFill", &json!({ "gradient": params })).unwrap();
+    assert_eq!((fill_gradient(&s, id).gradient.spread, fill_gradient(&s, id).gradient.repeats), (GradientSpread::Pad, 2), "{params}");
+}
+
+/// A spread or count a gradient can't take is an error, from every command that sets one, and the
+/// gradient stays as it was: an unknown spread, a count that is not a whole number from 1 to 100,
+/// and a spread other than pad on a freeform gradient.
+#[test]
+fn a_bad_spread_or_count_is_refused() {
+    let mut s = session();
+    let id = rect(&mut s, 100.0, 100.0, 200.0, 100.0);
+    s.execute("paint.setFill", &json!({"gradient": {"kind": "radial", "spread": "repeat", "repeats": 3}})).unwrap();
+    let before = fill_gradient(&s, id);
+    let steps = s.doc().unwrap().history.undo.len();
+    for bad in [json!({"spread": "mirror"}), json!({"spread": 1}), json!({"spread": true})] {
+        let e = s.execute("paint.editGradient", &bad).unwrap_err().to_string();
+        assert!(e.contains("`spread` must be pad, repeat or reflect"), "{bad}: {e}");
+    }
+    for n in [json!(0), json!(-2), json!(1.5), json!(101), json!(1e9), json!("3"), json!(f64::MAX)] {
+        let e = s.execute("paint.editGradient", &json!({ "repeats": n })).unwrap_err().to_string();
+        assert!(e.contains("`repeats` must be a whole number from 1 to 100"), "{n}: {e}");
+        let e = s.execute("paint.setFill", &json!({"gradient": {"kind": "linear", "repeats": n}})).unwrap_err().to_string();
+        assert!(e.contains("`repeats`"), "{n}: {e}");
+    }
+    let freeform = json!({"kind": "freeform", "spread": "reflect"});
+    let e = s.execute("paint.editGradient", &freeform).unwrap_err().to_string();
+    assert!(e.contains("`spread` applies to linear, radial, conic and diamond gradients"), "{e}");
+    let e = s.execute("paint.setFill", &json!({ "gradient": freeform })).unwrap_err().to_string();
+    assert!(e.contains("`spread` applies to"), "{e}");
+    assert_eq!(fill_gradient(&s, id), before);
+    assert_eq!(s.doc().unwrap().history.undo.len(), steps);
+    // Pad on a freeform gradient is allowed (it has nothing to spread), and 100 is the most.
+    s.execute("paint.editGradient", &json!({"repeats": 100})).unwrap();
+    s.execute("paint.editGradient", &json!({"kind": "freeform", "spread": "pad"})).unwrap();
+    // A repeating gradient turned freeform: its params, which carry no spread, set it again.
+    s.execute("paint.editGradient", &json!({"kind": "radial", "spread": "reflect"})).unwrap();
+    s.execute("paint.editGradient", &json!({"kind": "freeform"})).unwrap();
+    let params = vectorcraft_tools::params::gradient_params(&fill_gradient(&s, id));
+    assert!(params.get("spread").is_none(), "{params}");
+    s.execute("paint.setFill", &json!({ "gradient": params })).unwrap();
+}
+
+/// A spread for a selected gradient applies while the gradient used last, the default, is a
+/// freeform one, which keeps no spread.
+#[test]
+fn a_spread_for_a_selected_gradient_leaves_a_freeform_default_alone() {
+    use vectorcraft_color::GradientSpread;
+    let mut s = session();
+    let a = rect(&mut s, 0.0, 0.0, 100.0, 100.0);
+    s.execute("paint.setFill", &json!({"gradient": {"kind": "linear"}})).unwrap();
+    rect(&mut s, 200.0, 0.0, 100.0, 100.0);
+    s.execute("paint.setFill", &json!({"gradient": {"kind": "freeform"}})).unwrap();
+    s.execute("paint.editGradient", &json!({"ids": [a.0], "spread": "repeat", "repeats": 3})).unwrap();
+    let g = fill_gradient(&s, a);
+    assert_eq!((g.gradient.spread, g.gradient.repeats), (GradientSpread::Repeat, 3));
+}
+
+/// A preset keeps its spread and count: saved from a gradient, applied to another object.
+#[test]
+fn a_gradient_preset_keeps_its_spread() {
+    use vectorcraft_color::GradientSpread;
+    let mut s = session();
+    let a = rect(&mut s, 0.0, 0.0, 100.0, 100.0);
+    s.execute("paint.setFill", &json!({"gradient": {"kind": "conic", "spread": "reflect", "repeats": 5}})).unwrap();
+    s.execute("gradient.presets.save", &json!({"name": "Fan"})).unwrap();
+    let b = rect(&mut s, 200.0, 0.0, 100.0, 100.0);
+    s.execute("paint.setFill", &json!({"gradient": {"kind": "linear"}})).unwrap();
+    s.execute("gradient.presets.apply", &json!({"name": "Fan"})).unwrap();
+    let g = fill_gradient(&s, b);
+    assert_eq!((g.gradient.kind, g.gradient.spread, g.gradient.repeats), (GradientKind::Conic, GradientSpread::Reflect, 5));
+    assert_eq!(fill_gradient(&s, a).gradient.repeats, 5);
+}
+
+/// A gradient set back to Pad keeps its count for later, and still matches a saved preset and a
+/// swatch of the same gradient; while it repeats, the spread tells them apart.
+#[test]
+fn a_padding_gradient_matches_whatever_count_it_keeps() {
+    let mut s = session();
+    let a = rect(&mut s, 0.0, 0.0, 100.0, 100.0);
+    let ramp = json!({"kind": "linear", "stops": [{"offset": 0, "color": "#ff0000"}, {"offset": 1, "color": "#0000ff"}]});
+    s.execute("paint.setFill", &json!({ "gradient": ramp })).unwrap();
+    s.execute("gradient.presets.save", &json!({"name": "Plain"})).unwrap();
+    s.execute("swatch.new", &json!({"name": "Plain", "paint": {"gradient": ramp}})).unwrap();
+    let unused = |s: &mut Session| s.execute("swatch.unused", &json!({})).unwrap()["names"].as_array().unwrap().contains(&json!("Plain"));
+    assert!(!unused(&mut s));
+    s.execute("paint.editGradient", &json!({"spread": "repeat", "repeats": 5})).unwrap();
+    assert_eq!(s.active_saved_gradient_preset(), None, "a repeating gradient is another ramp");
+    assert!(unused(&mut s), "nothing paints the swatch's gradient");
+    s.execute("paint.editGradient", &json!({"spread": "pad"})).unwrap();
+    assert_eq!(fill_gradient(&s, a).gradient.repeats, 5);
+    assert_eq!(s.active_saved_gradient_preset(), Some("Plain"));
+    assert!(!unused(&mut s), "the gradient paints as the swatch does");
 }

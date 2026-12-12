@@ -25,10 +25,15 @@ fn ids_stand_in_for_the_selection() {
         ("object.makePixelPerfect", json!({})),
     ] {
         let (mut s, id) = doc_with_rect();
+        assert!(s.execute(cmd, &params).is_err(), "{cmd}: nothing selected and no ids");
+        let (before, undo) = (s.doc().unwrap().doc.clone(), s.doc().unwrap().history.undo.len());
         let mut p = params;
         p["ids"] = json!([id]);
         let r = s.execute(cmd, &p);
         assert!(r.is_ok(), "{cmd}: {r:?}");
+        let st = s.doc().unwrap();
+        assert_ne!(st.doc, before, "{cmd}: the object given is changed");
+        assert_eq!(st.history.undo.len(), undo + 1, "{cmd}: one undo step");
     }
 }
 
@@ -94,8 +99,47 @@ fn run_fresh(
     params: &serde_json::Value,
 ) -> (std::result::Result<serde_json::Value, String>, Option<std::sync::Arc<vectorcraft_doc::Document>>) {
     let (mut s, ..) = doc_with_type();
-    let r = s.execute(cmd, params).map_err(|e| e.to_string());
+    let r = s.execute(cmd, params).map(|v| without_plugin_effects(cmd, v)).map_err(|e| e.to_string());
     (r, s.doc().ok().map(|d| d.doc.clone()))
+}
+
+/// `cmd`'s result with the plug-in effects (`plugin.<id>`) taken out of `effect.list`'s catalog.
+/// The plug-in tests install and remove plug-ins in the process-wide registry while these
+/// comparisons run, so two runs of `effect.list` can list different plug-ins.
+fn without_plugin_effects(cmd: &str, mut r: serde_json::Value) -> serde_json::Value {
+    if cmd == "effect.list"
+        && let Some(catalog) = r.get_mut("catalog").and_then(serde_json::Value::as_array_mut)
+    {
+        catalog.retain(|e| !e["id"].as_str().is_some_and(|id| id.starts_with(vectorcraft_plugins::PREFIX)));
+    }
+    r
+}
+
+/// Whether two results of `cmd` are the same, apart from the plug-in effects in `effect.list`'s
+/// catalog ([`without_plugin_effects`]).
+fn same_without_plugin_effects(cmd: &str, x: &serde_json::Value, y: &serde_json::Value) -> bool {
+    if cmd == "effect.list" { without_plugin_effects(cmd, x.clone()) == without_plugin_effects(cmd, y.clone()) } else { x == y }
+}
+
+/// Two `effect.list` results that differ only in a plug-in effect in the catalog compare the same;
+/// a difference in a built-in effect, in `applied` or in `activeItem`, or in another command's
+/// result, does not.
+#[test]
+fn plugin_effects_are_left_out_of_the_effect_list_comparison() {
+    let list = |catalog: &[&str], applied: serde_json::Value, active: serde_json::Value| {
+        let catalog: Vec<_> = catalog.iter().map(|id| json!({"id": id, "label": id})).collect();
+        json!({"catalog": catalog, "applied": applied, "activeItem": active})
+    };
+    let base = list(&["stylize.dropShadow"], json!([]), json!(null));
+    let with_plugin = list(&["stylize.dropShadow", "plugin.test.glow"], json!([]), json!(null));
+    assert!(same_without_plugin_effects("effect.list", &base, &with_plugin));
+    assert!(same_without_plugin_effects("effect.list", &with_plugin, &base));
+    assert_eq!(without_plugin_effects("effect.list", with_plugin.clone()), base);
+    assert!(!same_without_plugin_effects("effect.list", &base, &list(&[], json!([]), json!(null))), "a built-in effect");
+    assert!(!same_without_plugin_effects("effect.list", &base, &list(&["stylize.dropShadow"], json!([{"id": 3}]), json!(null))), "applied");
+    assert!(!same_without_plugin_effects("effect.list", &base, &list(&["stylize.dropShadow"], json!([]), json!(0))), "activeItem");
+    assert!(!same_without_plugin_effects("object.transform", &base, &with_plugin), "another command");
+    assert_eq!(without_plugin_effects("object.transform", with_plugin.clone()), with_plugin);
 }
 
 /// Every command whose params description names both `id` and `ids` (`{ids?|id?}`, `{id?, ids?:
@@ -265,7 +309,7 @@ fn ids_and_selection(cmd: &str, picks: &[usize]) -> std::result::Result<bool, St
     with_ids["ids"] = json!(list);
     let (a, b) = (given.execute(cmd, &with_ids), selected.execute(cmd, &params));
     let same_result = match (&a, &b) {
-        (Ok(x), Ok(y)) => x == y,
+        (Ok(x), Ok(y)) => same_without_plugin_effects(cmd, x, y),
         (Err(x), Err(y)) => x.to_string() == y.to_string(),
         _ => false,
     };
@@ -329,6 +373,7 @@ fn ids_cases(d: u64) -> Vec<(&'static str, &'static str, serde_json::Value, Unse
         ("edit.colors.invert", "ids", json!({}), Selected),
         ("edit.colors.toCMYK", "ids", json!({}), Selected),
         ("edit.colors.toGrayscale", "ids", json!({}), Selected),
+        ("edit.colors.toIndexed", "ids", json!({}), Selected),
         ("edit.colors.toRGB", "ids", json!({}), Selected),
         ("edit.colors.saturate", "ids", json!({"intensity": 50}), Selected),
         ("edit.colors.adjustBalance", "ids", json!({"r": 20}), Selected),
@@ -337,7 +382,7 @@ fn ids_cases(d: u64) -> Vec<(&'static str, &'static str, serde_json::Value, Unse
         ("addon.color.filter", "ids", json!({"effect": "addon.color.invert"}), Selected),
         ("addon.color.applyNearestSwatch", "ids", json!({}), Selected),
         ("edit.colors.overprintBlack", "ids", json!({}), Selected),
-        ("edit.findReplace", "ids", json!({"find": "A", "replace": "B"}), Gives(json!({"count": 1}))),
+        ("edit.findReplace", "ids", json!({"find": "A", "replace": "B"}), Gives(json!({"count": 1, "replaced": 1}))),
         ("layer.highlight", "ids", json!({}), Fails("missing ids")),
         ("layer.move", "ids", json!({ "target": d }), Fails("missing ids")),
         ("library.add", "ids", json!({"kind": "graphic"}), Selected),
@@ -481,8 +526,10 @@ fn ids_null_takes_the_selection_in_every_command_that_falls_back_to_it() {
         ("addon.arrange.sort", json!({"by": "area", "apply": "x"}), both),
         ("addon.cleanup.simplify", json!({}), rect),
         ("addon.cleanup.deepUngroup", json!({}), rect),
+        ("addon.cleanup.releaseAll", json!({}), rect),
         ("addon.cleanup.rejoin", json!({}), rect),
         ("addon.color.nearestSwatch", json!({}), rect),
+        ("addon.color.randomFill", json!({"seed": 1}), rect),
         ("addon.pathtools.cornerSet", json!({"radius": 2}), rect),
         ("addon.pathtools.cornerRemove", json!({}), rect),
         ("addon.pathtools.shape.convert", json!({}), rect),
