@@ -42,10 +42,25 @@ fn the_artboard_tool_names_its_active_artboard_once() {
 fn shift_clicking_a_name_toggles_selection_and_a_plain_click_activates() {
     let mut app = app_with(2);
     use_tool(&mut app, "artboard");
-    select_named_artboard(&mut app, 1, false);
+    select_named_artboard(&mut app, 1, Mods::default());
     assert_eq!(app.session.tool_options()["active"], json!(1));
-    select_named_artboard(&mut app, 0, true);
+    select_named_artboard(&mut app, 0, Mods::SHIFT);
     assert!(app.session.tool_options()["selected"].as_array().is_some_and(|a| a.contains(&json!(0))));
+}
+
+#[test]
+fn a_plain_name_click_enters_the_artboard_tool_on_the_named_board() {
+    let mut app = app_with(2);
+    app.run("artboard.setProps", json!({"index": 1, "locked": true})).unwrap();
+    select_named_artboard(&mut app, 1, Mods::default());
+    assert_eq!(app.session.tool_id(), "selection");
+    assert_eq!(app.view().unwrap().artboard, 1);
+    app.run("artboard.setProps", json!({"index": 1, "locked": false})).unwrap();
+    select_named_artboard(&mut app, 0, Mods::SHIFT);
+    assert_eq!(app.session.tool_id(), "selection");
+    select_named_artboard(&mut app, 1, Mods::default());
+    assert_eq!(app.session.tool_id(), "artboard");
+    assert_eq!(app.session.tool_options()["active"], json!(1));
 }
 
 #[test]
@@ -54,12 +69,12 @@ fn outline_has_white_artboards_on_a_white_canvas_with_line_edges() {
     let app = app_with(2);
     let st = app.session.active().unwrap();
     assert_eq!(pasteboard_color(&app, st, true), PasteboardColor::Custom(DataColor::new(Color32::WHITE)));
-    assert_eq!(border(true), PageBorder::Line);
+    assert_eq!(border(&app, true), PageBorder::Line);
     let outline = frames_of(&app, true);
     assert_eq!(outline.len(), 2, "a frame for each artboard");
     assert!(outline.iter().all(|f| f.fill == Some(PageFill::Color(DataColor::new(Color32::WHITE)))));
     assert_eq!(pasteboard_color(&app, st, false), PasteboardColor::Default);
-    assert_eq!(border(false), PageBorder::DropShadow);
+    assert_eq!(border(&app, false), PageBorder::DropShadow);
     let preview = frames_of(&app, false);
     assert_eq!(preview.len(), 2, "a frame for each artboard");
     assert!(preview.iter().all(|f| f.fill.is_some()));
@@ -83,12 +98,12 @@ fn overprint_preview_draws_a_white_canvas_without_shadows() {
             let at = format!("{id} {on}, canvas color {canvas_color}");
             if on {
                 assert_eq!(pasteboard_color(&app, st, false), white, "{at}");
-                assert_eq!(border(false), PageBorder::None, "{at}");
+                assert_eq!(border(&app, false), PageBorder::None, "{at}");
             } else {
                 assert_eq!(pasteboard_color(&app, st, false), before, "{at}");
-                assert_eq!(border(false), PageBorder::DropShadow, "{at}");
+                assert_eq!(border(&app, false), PageBorder::DropShadow, "{at}");
             }
-            assert_eq!(border(true), PageBorder::Line, "{at}");
+            assert_eq!(border(&app, true), PageBorder::Line, "{at}");
             let frames = frames_of(&app, false);
             assert_eq!(frames.len(), 2, "{at}: a frame for each artboard");
             assert!(frames.iter().all(|f| f.fill.is_some()), "{at}");

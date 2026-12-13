@@ -1,17 +1,17 @@
 //! Pathfinder panel (`object.pathfinder.*`) and Object → Path commands backed by
-//! `vectorcraft-pathops`: Offset Path, Outline Stroke, Simplify, Add Anchor Points, Split Into Grid,
+//! `craft-pathops`: Offset Path, Outline Stroke, Simplify, Add Anchor Points, Split Into Grid,
 //! Clean Up and Divide Objects Below.
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
+use craft_geom::{FillRule, PathData, SubPath};
+use craft_pathops as po;
+use craft_pathops::{BoolOp, PathfinderOp};
 use serde_json::{Value, json};
 use vectorcraft_color::BlendMode;
 use vectorcraft_doc::appearance::{AppearanceItem, StrokeLayer};
 use vectorcraft_doc::{AnchorRef, Appearance, Document, LockedArtboards, Node, NodeId, NodeKind, SegmentRef, TextObject};
-use vectorcraft_geom::{FillRule, PathData, SubPath};
-use vectorcraft_pathops as po;
-use vectorcraft_pathops::{BoolOp, PathfinderOp};
 
 use super::edit::{selected_roots, selection_roots};
 use super::expand::{fill_shape, reshaped, seeded};
@@ -218,12 +218,12 @@ pub(crate) fn len_param(p: &Value, key: &str) -> Option<f64> {
     }
 }
 
-/// The number `p` gives `cmd` for `key`, or `None` when `p` leaves it out or gives null. A string
-/// counts only when all of it is a number (`"20"`). Any other value, such as `true`, `"wide"` or
-/// `"20abc"`, is an error: "`{key}` must be a number, not {v}".
+/// The number `p` gives `cmd` for `key`, or `None` when `p` leaves it out. A string counts only when
+/// all of it is a number (`"20"`). Any other value, such as null, `true`, `"wide"` or `"20abc"`, is
+/// an error: "`{key}` must be a number, not {v}".
 pub(crate) fn number_given(p: &Value, key: &str, cmd: &str) -> Result<Option<f64>> {
-    match p.get(key) {
-        None | Some(Value::Null) => Ok(None),
+    match super::given(p, key) {
+        None => Ok(None),
         Some(v) => match v {
             Value::String(s) => whole_number(s),
             _ => num_param(p, key),
@@ -233,12 +233,12 @@ pub(crate) fn number_given(p: &Value, key: &str, cmd: &str) -> Result<Option<f64
     }
 }
 
-/// The distance `p` gives `cmd` for `key`, or `None` when `p` leaves it out or gives null. A string
-/// counts only when all of it is a length that [`vectorcraft_doc::Unit::parse`] reads (`"5 mm"`) or a
-/// number. Any other value, such as `"20abc"`, is an error, as [`number_given`] gives it.
+/// The distance `p` gives `cmd` for `key`, or `None` when `p` leaves it out. A string counts only
+/// when all of it is a length that [`vectorcraft_doc::Unit::parse`] reads (`"5 mm"`) or a number. Any
+/// other value, such as null or `"20abc"`, is an error, as [`number_given`] gives it.
 pub(crate) fn length_given(p: &Value, key: &str, cmd: &str) -> Result<Option<f64>> {
-    match p.get(key) {
-        None | Some(Value::Null) => Ok(None),
+    match super::given(p, key) {
+        None => Ok(None),
         Some(v) => match v {
             Value::String(s) => vectorcraft_doc::Unit::Points.parse(s).filter(|v| v.is_finite()).or_else(|| whole_number(s)),
             _ => num_param(p, key),
@@ -364,6 +364,22 @@ fn each_leaf(n: &Node, f: &mut impl FnMut(&Node)) {
     }
 }
 
+/// Calls `f` with each leaf shape of [`leaves`] that is shown: a hidden object, and everything
+/// inside a hidden group, is skipped.
+fn each_shown_leaf(n: &Node, f: &mut impl FnMut(&Node)) {
+    if !n.visible {
+        return;
+    }
+    match &n.kind {
+        NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } => {
+            for c in children {
+                each_shown_leaf(c, f);
+            }
+        }
+        _ => each_leaf(n, f),
+    }
+}
+
 /// [`leaves`] as a Pathfinder operation takes them: a compound shape is one shape, the area it
 /// draws painted as it is, with the symbol instances among its members as their symbols' art from
 /// `d` (its members as they are past a live Pathfinder's budget).
@@ -459,7 +475,7 @@ fn clipped(path: PathData, rule: FillRule, clip: &Clip, lines: bool, precision: 
         // line crosses between two samples, can be missed.
         let step = (within.width().min(within.height()) / 16.0).max(precision);
         let outline = clip.path.to_bezpath();
-        let outside = |q| !vectorcraft_geom::hit::fill_contains(&outline, clip.rule, q);
+        let outside = |q| !craft_geom::hit::fill_contains(&outline, clip.rule, q);
         match super::draw2::erase_outline(&open, step, &outside) {
             Some(pieces) => subs.extend(pieces.into_iter().flat_map(|p| p.subpaths)),
             None => subs.extend(open.subpaths),
@@ -707,7 +723,13 @@ fn pf_options(s: &mut Session, p: &Value, id: &str) -> Result<PathfinderOptions>
     Ok(options)
 }
 
+/// Runs `op` on the selection. A step that shares the name of the operation's Pathfinder effect
+/// (Outline, Divide, Minus Back…) keeps that effect's id, so History names it as the effect.
 fn run_pf(s: &mut Session, p: &Value, op: PathfinderOp) -> Result<Value> {
+    s.edit_effect(&format!("pathfinder.{}", pf_id(op)), |s| apply_pf(s, p, op))
+}
+
+fn apply_pf(s: &mut Session, p: &Value, op: PathfinderOp) -> Result<Value> {
     let roots = selected_roots(s)?;
     if roots.is_empty() {
         return Err(EngineError::Other("nothing selected".into()));
@@ -899,7 +921,7 @@ fn run_pf(s: &mut Session, p: &Value, op: PathfinderOp) -> Result<Value> {
 // ---------- Trap ----------
 
 /// Pathfinder panel › Trap ([`vectorcraft_render::effects::trap`]): the traps between the selected
-/// objects' leaf shapes, as one group of overprinting paths above the topmost selected object.
+/// objects' shown leaf shapes (hidden ones do not print), as one group of overprinting paths above the topmost selected object.
 fn trap(s: &mut Session, p: &Value) -> Result<Value> {
     use vectorcraft_render::effects::trap::{TRAP_LABEL, TrapOptions, TrapSource, trap_appearance, try_traps};
     const ID: &str = "object.pathfinder.trap";
@@ -931,7 +953,7 @@ fn trap(s: &mut Session, p: &Value) -> Result<Value> {
         let mut sources = vec![];
         for id in &roots {
             let n = d.node(*id).ok_or(EngineError::NoNode(*id))?;
-            each_leaf(n, &mut |l| {
+            each_shown_leaf(n, &mut |l| {
                 if let Some((path, rule)) = node_path(l) {
                     sources.push(TrapSource { path, rule, fill: style_of(l).appearance.fill_paint() });
                 }
@@ -1681,7 +1703,7 @@ fn split_into_grid(s: &mut Session, p: &Value) -> Result<Value> {
     let (row_gutter, height) = grid_axis(p, rows, ["height", "rowGutter", "totalHeight"], b.height());
     let (col_gutter, width) = grid_axis(p, cols, ["width", "columnGutter", "totalWidth"], b.width());
     let (rows, cols) = (rows as usize, cols as usize);
-    let cells = po::split_into_grid(vectorcraft_geom::Rect::new(b.x0, b.y0, b.x0 + width, b.y0 + height), rows, cols, (row_gutter, col_gutter));
+    let cells = po::split_into_grid(craft_geom::Rect::new(b.x0, b.y0, b.x0 + width, b.y0 + height), rows, cols, (row_gutter, col_gutter));
     if cells.is_empty() {
         return Err(too_small());
     }

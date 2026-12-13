@@ -4,12 +4,12 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
+use craft_geom::shapes::CornerKind;
+use craft_geom::{Affine, FillRule, PathData, Point, Rect, Vec2};
 use serde_json::{Value, json};
 use vectorcraft_color::{BlendMode, Paint};
 use vectorcraft_doc::corners::{convert_radii_relative, set_corners};
 use vectorcraft_doc::{Appearance, Document, Knockout, LiveCorners, LiveShape, Node, NodeId, NodeKind, OrientedBox, Scaling};
-use vectorcraft_geom::shapes::CornerKind;
-use vectorcraft_geom::{Affine, FillRule, PathData, Point, Rect, Vec2};
 use vectorcraft_render::effects;
 
 use super::edit::{duplicate_beside, outermost, selected_roots, selected_roots_to_transform};
@@ -40,6 +40,7 @@ pub(crate) use pixelgrid::{
     align_new_object, aligned_symbol_transforms, aligned_symbols, can_align, keep_aligned_in, keep_aligned_in_with, keep_compound_aligned,
     keep_pixel_aligned, keep_symbol_instances_aligned, refresh as refresh_pixel_aligned, resnap, snap_if_aligned, snap_symbol_art, snaps_after_edit,
 };
+pub(crate) use props::check_props;
 pub(super) use shape::recut;
-pub(crate) use transform::{apply_transform, nudge_step, preview_copies, scaling, transform_node, transform_patterns, transforms_objects};
+pub(crate) use transform::{apply_move, nudge_step, preview_copies, scaling, transform_node, transform_patterns, transforms_objects};
 pub use transform::{reflect_axis, scale_factors, shear_tangent};

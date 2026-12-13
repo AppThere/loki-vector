@@ -61,17 +61,17 @@ use std::collections::BTreeSet;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
 
-use craft::behavior::{IconId, Mixed};
+use craft::behavior::{CancelReason, EditEvent, IconId, Mixed, Selection};
 use craft::color_ui::ui::{ChannelRule, HarmonyCommand};
-use craft::color_ui::ui::{PaintChip, PaintChipSize, PairWell, SwatchPair, SwatchPairOutput, SwatchPalette, Well};
+use craft::color_ui::ui::{PaintChip, PaintChipSize, PairWell, SwatchPair, SwatchPairOutput, Well};
 use craft::keymap::CommandRef;
 use craft::theme::Srgba;
 use craft::theme::variant::Tone;
 use craft::ui::buttons::{IconButton, Link, PopupMark};
-use craft::ui::choice::{Radio, RadioGroup, SwatchSpacing};
+use craft::ui::choice::{Radio, RadioGroup, Swatch, SwatchRows, SwatchSpacing, SwatchTable};
 use craft::ui::contract::{
-    Bind, CaptionColumn, CommandSet as _, Entry, Gap, LabelScheme, ListDrag, Pad, PopupKind, Props as _, Show as _, ShowContainer as _, Sizing,
-    Trigger,
+    ActivateOn, Bind, CaptionColumn, CommandSet as _, EditResponse, Entry, Gap, LabelScheme, LeastWidth, ListDrag, Pad, PopupKind, Props as _,
+    Show as _, ShowCollection as _, ShowContainer as _, Sizing, SpaceAction, Trigger,
 };
 use craft::ui::display::{Divider, Shade, Text};
 use craft::ui::form::{Field, FieldGroup};
@@ -85,16 +85,16 @@ use craft::ui::runtime::commands::CommandStates;
 use craft::ui::runtime::env::{Label, with_env};
 use craft::ui::sections::{HeaderStrength, Section};
 use craft::ui::text::{NumberField, link_toggle};
+use craft_geom::shapes::CornerKind;
 use egui::Ui;
 use serde_json::{Value, json};
 use vectorcraft_color::{BlendMode, Color, Paint};
 use vectorcraft_doc::{LiveCorners, LiveShape, Node, NodeId, NodeKind, StrokeLayer};
 use vectorcraft_engine::inspect::StrokeMixed;
-use vectorcraft_geom::shapes::CornerKind;
 
 use crate::VectorcraftApp;
 use crate::canvas::rulers::general_lengths;
-use crate::edits::{EditPath, apply_edits};
+use crate::edits::{EditPath, apply_edits, apply_event};
 use crate::paint_preview::well_paint;
 use crate::panel_drag::PanelDrag;
 
@@ -182,15 +182,15 @@ pub(crate) fn corner_radius_row(app: &mut VectorcraftApp, ui: &mut Ui, n: &Node)
 }
 
 /// The Corner select of a live rectangle whose corners share one radius field: the kind of all
-/// four corners, also while some of them are Direct-Selected, blank when they differ. It is one
-/// number cell wide, as the Corner Radius field above it is. A pick sets it on every corner of each
+/// four corners, also while some of them are Direct-Selected, blank when they differ. It is as
+/// wide as its widest kind, so each kind's name shows whole. A pick sets it on every corner of each
 /// selected live rectangle ([`set_rectangle_kinds`]).
 fn corner_kind_row(app: &mut VectorcraftApp, ui: &mut Ui, n: &Node) {
     let Some(lc) = LiveCorners::of(n) else { return };
     let entries = corner_entries();
     let current = lc.style(&lc.all()).1.map_or(Mixed::Mixed, Mixed::Same);
     let picked = Field::new(tl!("Corner"))
-        .show(ui, |ui, _| Select::new(tl!("Corner"), Bind::given(current), &entries).number_cell().show(ui).events.committed().copied())
+        .show(ui, |ui, _| Select::new(tl!("Corner"), Bind::given(current), &entries).sizing(Sizing::Content).show(ui).events.committed().copied())
         .inner
         .flatten();
     if let Some(kind) = picked {
@@ -491,6 +491,24 @@ pub(crate) fn set_picked_corners(app: &mut VectorcraftApp, picked: &PickedCorner
     app.run("object.setLiveShape", p).ok();
 }
 
+/// Applies the edits of a corner radius field showing [`PickedCorners::radius`] to `picked`'s corners: every value of a
+/// scrub, a wheel run or typing sets them, and the gesture is one undo step. A field left blank puts back the radii the
+/// edit began with. The Control bar's field, the Properties panel's and the Corners pop-up's share it.
+pub(crate) fn apply_picked_radius(app: &mut VectorcraftApp, picked: &PickedCorners, edit: &EditResponse<Option<f64>>) {
+    for event in &edit.events {
+        let blank = match event {
+            EditEvent::Commit { id, after: None, .. } => Some(EditEvent::cancel(*id, CancelReason::Dismissed, None)),
+            _ => None,
+        };
+        apply_event(app, blank.as_ref().unwrap_or(event), &EditPath::Scope, &mut |app, v: &Option<f64>, _| {
+            // A negative radius typed in rounds nothing: the command takes 0 or more.
+            if let Some(r) = v {
+                set_picked_corners(app, picked, json!({"radius": r.max(0.0)}));
+            }
+        });
+    }
+}
+
 /// The Corners link of the Control bar and the Properties panel: a click on it opens or closes
 /// [`corners_popup`] under it.
 pub(crate) fn corners_link(app: &mut VectorcraftApp, ui: &mut Ui) {
@@ -536,12 +554,7 @@ fn corners_popup(app: &mut VectorcraftApp, ui: &mut Ui) {
     });
     // Applied after the Stack, whose body runs twice (measure, then real), as the radios' `set`.
     if let Some(radius) = radius {
-        apply_edits(app, &radius, EditPath::Scope, |app, v: &Option<f64>, _| {
-            // A negative radius typed in rounds nothing: the command takes 0 or more.
-            if let Some(r) = v {
-                set_picked_corners(app, &picked, json!({"radius": r.max(0.0)}));
-            }
-        });
+        apply_picked_radius(app, &picked, &radius);
     }
     if let Some(p) = set {
         set_picked_corners(app, &picked, p);
@@ -948,9 +961,9 @@ pub(crate) fn current_stroke(app: &VectorcraftApp) -> Option<StrokeLayer> {
     app.session.shown_stroke()
 }
 
-/// Which Stroke panel values the selection doesn't share and whether Align Stroke applies
-/// ([`vectorcraft_engine::DocState::stroke_mixed`]), cached per document revision. While the Type
-/// tool edits text, the selected characters' stroke shows as it is, and aligns to their glyphs.
+/// Returns which Stroke panel values the edited strokes do not share and whether Align Stroke applies
+/// ([`vectorcraft_engine::Session::stroke_mixed`]), cached by document revision and active Appearance row.
+/// While the Type tool edits text, the selected characters' stroke shows as it is, and aligns to their glyphs.
 /// While the Live Paint Bucket is active, the panel shows the one stroke it paints with, as it does
 /// with nothing selected.
 pub(crate) fn stroke_mixed(app: &VectorcraftApp, ctx: &egui::Context) -> StrokeMixed {
@@ -961,11 +974,11 @@ pub(crate) fn stroke_mixed(app: &VectorcraftApp, ctx: &egui::Context) -> StrokeM
         return StrokeMixed { can_align: true, ..Default::default() };
     }
     let Some(st) = app.session.active() else { return StrokeMixed::default() };
-    let key = (st.uid, st.revision);
-    match pstate::<Option<((u64, u64), StrokeMixed)>>(ctx, "stroke-mixed") {
+    let key = (st.uid, st.revision, app.session.appearance_item());
+    match pstate::<Option<((u64, u64, Option<usize>), StrokeMixed)>>(ctx, "stroke-mixed") {
         Some((k, mixed)) if k == key => mixed,
         _ => {
-            let mixed = st.stroke_mixed();
+            let mixed = app.session.stroke_mixed();
             set_pstate(ctx, "stroke-mixed", Some((key, mixed)));
             mixed
         }
@@ -1034,16 +1047,25 @@ pub(crate) fn active_paint(app: &VectorcraftApp) -> Paint {
     if app.session.fill_active { f } else { s }
 }
 
-/// The Fill/Stroke proxy: fill and stroke wells (the stroke a ring), the active one in front, with
+/// The Fill and Stroke wells of a proxy, for this proxy and the Color panel's pair: a color, a
+/// gradient or None drawn as itself, a pattern as the well's plain fill (no texture is supplied), "?"
+/// when the selected objects' paints differ, and the stroke as a ring.
+pub(crate) fn proxy_wells(app: &VectorcraftApp, ctx: &egui::Context) -> [PairWell; 2] {
+    let (fill, stroke) = current_paints(app);
+    let mixed = mixed_paints(app, ctx);
+    let well = |label: &'static str, paint: &Paint, mixed: bool| {
+        PairWell::paint(label, if mixed { Mixed::Mixed } else { Mixed::Same(well_paint(paint, &|_| None)) })
+    };
+    [well(tl!("Fill"), &fill, mixed.0), well(tl!("Stroke"), &stroke, mixed.1).ring(true)]
+}
+
+/// The Fill/Stroke proxy: fill and stroke wells ([`proxy_wells`]), the active one in front, with
 /// the Swap and Default buttons. Its clicks run commands ([`proxy_events`]); a paint dropped on a
 /// well that is not "?" paints that proxy.
 pub(crate) fn proxy(app: &mut VectorcraftApp, ui: &mut Ui) {
     let (fill, stroke) = current_paints(app);
     let mixed = mixed_paints(app, ui.ctx());
-    let well = |label: &'static str, paint: &Paint, mixed: bool| {
-        PairWell::paint(label, if mixed { Mixed::Mixed } else { Mixed::Same(well_paint(paint, &|_| None)) })
-    };
-    let wells = [well(tl!("Fill"), &fill, mixed.0), well(tl!("Stroke"), &stroke, mixed.1).ring(true)];
+    let wells = proxy_wells(app, ui.ctx());
     let active = if app.session.fill_active { Well::Primary } else { Well::Secondary };
     let current = app.session.active().map(|st| (st.uid, st.reverts));
     let out = SwatchPair::new(tl!("Fill and Stroke"), wells, Bind::given(active))
@@ -1111,27 +1133,40 @@ fn drop_paint(app: &mut VectorcraftApp, well: Well, drag: &PanelDrag) {
     }
 }
 
-/// The open Fill/Stroke chip popover: the chip it hangs from and whether it shows the Color
-/// panel's mixer instead of the swatches.
+/// The open Fill/Stroke chip popover: the chip it hangs from and the panel it shows.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PaintPopover {
     /// The response id of the chip that opened it.
     chip: egui::Id,
-    /// The mixer shows, not the swatches.
-    mixer: bool,
+    /// The panel it shows.
+    view: ChipView,
+}
+
+/// The panel a Fill/Stroke chip popover shows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ChipView {
+    /// The Swatches panel.
+    Swatches,
+    /// The Color panel's mixer.
+    Mixer,
+    /// The Gradient panel: the stops of the proxy's gradient, each one's color editable.
+    Gradient,
 }
 
 /// The Fill (or `stroke`) chip of the Control bar and the Properties panel: a small square of the proxy's paint, "?"
 /// when the selected objects' paints differ, the stroke as a ring, as production drew both. A click brings that proxy
-/// forward and opens a popover with the Swatches panel; Shift-click (or the popover's toggle)
-/// shows the Color panel's mixer instead.
+/// forward and opens a popover with the Swatches panel, or with the Gradient panel when the proxy is a gradient;
+/// Shift-click (or the popover's toggle) shows the Color panel's mixer instead.
 pub(crate) fn paint_chip(app: &mut VectorcraftApp, ui: &mut Ui, stroke: bool) {
     let (fill, stroke_paint) = current_paints(app);
     let mixed = mixed_paints(app, ui.ctx());
-    let (paint, mixed, label, tip) = if stroke {
-        (stroke_paint, mixed.1, tl!("Stroke"), tl!("Stroke: click for swatches, Shift-click for the color mixer"))
-    } else {
-        (fill, mixed.0, tl!("Fill"), tl!("Fill: click for swatches, Shift-click for the color mixer"))
+    let (paint, mixed) = if stroke { (stroke_paint, mixed.1) } else { (fill, mixed.0) };
+    let gradient = !mixed && matches!(paint, Paint::Gradient(_));
+    let (label, tip) = match (stroke, gradient) {
+        (true, false) => (tl!("Stroke"), tl!("Stroke: click for swatches, Shift-click for the color mixer")),
+        (true, true) => (tl!("Stroke"), tl!("Stroke: click to edit the gradient, Shift-click for the color mixer")),
+        (false, false) => (tl!("Fill"), tl!("Fill: click for swatches, Shift-click for the color mixer")),
+        (false, true) => (tl!("Fill"), tl!("Fill: click to edit the gradient, Shift-click for the color mixer")),
     };
     let shown = if mixed { Mixed::Mixed } else { Mixed::Same(well_paint(&paint, &|_| None)) };
     let fallback = srgba(&paint.color().unwrap_or(Color::BLACK));
@@ -1144,8 +1179,20 @@ pub(crate) fn paint_chip(app: &mut VectorcraftApp, ui: &mut Ui, stroke: bool) {
         .show(ui);
     let chip = out.edit.response.id;
     if let Some(mods) = out.clicked {
-        app.run("paint.toggleActive", json!({ "fill": !stroke })).ok();
-        app.ui.paint_popover = Some(PaintPopover { chip, mixer: mods.shift });
+        let view = match (mods.shift, gradient) {
+            (true, _) => ChipView::Mixer,
+            (false, true) => ChipView::Gradient,
+            (false, false) => ChipView::Swatches,
+        };
+        // A click that asks for the panel this chip's open popover already shows closes it (#11338); a click asking
+        // for another panel, or on the other chip, switches to that one.
+        let wanted = PaintPopover { chip, view };
+        if app.ui.paint_popover == Some(wanted) {
+            app.ui.paint_popover = None;
+        } else {
+            app.run("paint.toggleActive", json!({ "fill": !stroke })).ok();
+            app.ui.paint_popover = Some(wanted);
+        }
     }
     let mut open = app.ui.paint_popover.is_some_and(|p| p.chip == chip);
     if !open {
@@ -1153,42 +1200,54 @@ pub(crate) fn paint_chip(app: &mut VectorcraftApp, ui: &mut Ui, stroke: bool) {
     }
     // The popover keeps its own open state: the Swatches body opens menus of its own (Swatch
     // Libraries, Show Swatch Kinds), which close with it (#536).
-    // The Swatches body is one collection that scrolls inside the popover's room; the mixer scrolls with the popover.
+    // The Swatches body is one collection that scrolls inside the popover's room; the mixer and the Gradient panel
+    // scroll with the popover.
     let popover = Popover::new(label, Bind::bound(&mut open)).opened_by(&out.edit.response);
-    let popover = if app.ui.paint_popover.is_some_and(|p| p.mixer) { popover } else { popover.collection_body() };
+    let popover = if app.ui.paint_popover.is_some_and(|p| p.view == ChipView::Swatches) { popover.collection_body() } else { popover };
     let _ = popover.show(ui, |ui, _| paint_popover(app, ui));
     if !open {
         app.ui.paint_popover = None;
     }
 }
 
-/// The body of a Fill/Stroke chip popover: a Swatches / Color Mixer toggle above that panel's body.
+/// The body of a Fill/Stroke chip popover: a Swatches / Color Mixer / Gradient toggle above that panel's body.
 /// The mixer is the Color panel, so its menu comes along: the color modes (Grayscale, RGB, HSB,
-/// CMYK, Web Safe RGB), Invert, Complement and the rest (#4249).
+/// CMYK, Web Safe RGB), Invert, Complement and the rest (#4249). Its Hide Options and Show Recent Colors set the
+/// pop-up's own view, not the Color panel's ([`color::Place`]). The mixer is a dock column wide with its options shown
+/// or hidden. It edits the gradient stop selected in the Gradient view, and a double-click on a stop there opens its
+/// color.
 fn paint_popover(app: &mut VectorcraftApp, ui: &mut Ui) {
-    let mixer = app.ui.paint_popover.is_some_and(|p| p.mixer);
+    let view = app.ui.paint_popover.map_or(ChipView::Swatches, |p| p.view);
+    let mixer = view == ChipView::Mixer;
     let mut picked = None;
     Row::new().show(ui, |ui, _| {
-        for (icon, tip, m) in [("swatch-book", tl!("Swatches"), false), ("palette", tl!("Color Mixer (Shift-click the chip)"), true)] {
-            if IconButton::new(IconId::new(icon)).label(tip).tooltip(tip).selected(mixer == m).show(ui).clicked() {
-                picked = Some(m);
+        let views = [
+            ("swatch-book", tl!("Swatches"), ChipView::Swatches),
+            ("palette", tl!("Color Mixer (Shift-click the chip)"), ChipView::Mixer),
+            ("dc-gradient", tl!("Gradient"), ChipView::Gradient),
+        ];
+        for (icon, tip, v) in views {
+            if IconButton::new(IconId::new(icon)).label(tip).tooltip(tip).selected(view == v).show(ui).clicked() {
+                picked = Some(v);
             }
         }
         if mixer {
             let button = IconButton::new(IconId::new("menu")).label(tl!("Panel menu")).popup(PopupKind::Menu).show(ui).response;
             Menu::new(tl!("Panel menu")).opened_by(&button, Trigger::Click).show(ui, |ui, _| {
-                PanelMenu::new(color::menu_rows(app), Vec::new()).show(ui);
+                PanelMenu::new(color::popup_menu_rows(), Vec::new()).show(ui);
             });
         }
     });
-    if let (Some(m), Some(open)) = (picked, &mut app.ui.paint_popover) {
-        open.mixer = m;
+    if let (Some(v), Some(open)) = (picked, &mut app.ui.paint_popover) {
+        open.view = v;
     }
     Divider::horizontal().show(ui);
-    if mixer {
-        color::show(app, ui);
-    } else {
-        swatches::popover(app, ui);
+    match view {
+        ChipView::Mixer => {
+            Stack::new().width(LeastWidth::DockColumn).show(ui, |ui, _| color::show_popup(app, ui));
+        }
+        ChipView::Gradient => gradient::show(app, ui),
+        ChipView::Swatches => swatches::popover(app, ui),
     }
 }
 
@@ -1212,18 +1271,32 @@ pub(crate) fn command_warning(answer: &Value) -> Option<&str> {
 /// Run `cmd` live: while dragging, preview on top of an interaction snapshot; on release, commit
 /// it as one undo step. Falls back to a plain run when no document is open.
 pub(crate) fn live_run(app: &mut VectorcraftApp, label: &str, cmd: &str, params: Value, phase: Live) {
+    let _ = try_live_run(app, label, cmd, params, phase);
+}
+
+pub(crate) fn try_live_run(app: &mut VectorcraftApp, label: &str, cmd: &str, params: Value, phase: Live) -> Result<(), String> {
     // The canvas press that took the field's focus committed this gesture already (`committed_preview`).
     if phase == Live::Released && std::mem::take(&mut app.canvas.committed_preview) {
-        return;
+        return Ok(());
     }
-    if app.begin_interaction(label).is_ok() {
+    let setup = app.begin_interaction(label);
+    if setup.is_ok() {
         // As the scrub's undo step was, the gesture's previews stay in their document when another becomes active.
         if let Some(it) = app.session.active_mut().and_then(|st| st.interaction.as_mut()) {
             it.keep_on_switch = true;
+            // A drag that begins over a dialog's live preview takes its interaction over: the drag's preview replaces
+            // the dialog's, so the step is named for the drag, and commands from outside run inside it as they do in
+            // any panel's drag.
+            if it.dialog_preview && label != it.label {
+                it.label = label.to_string();
+                it.dialog = false;
+                it.dialog_preview = false;
+            }
         }
-        match app.session.preview(cmd, &params) {
+        let edit = app.session.preview(cmd, &params).map_err(|e| e.to_string());
+        match &edit {
             Ok(answer) => {
-                let warning = command_warning(&answer);
+                let warning = command_warning(answer);
                 let shown = app.ui.live_warning.take();
                 if let Some(warning) = warning {
                     app.status(warning.to_string());
@@ -1238,16 +1311,18 @@ pub(crate) fn live_run(app: &mut VectorcraftApp, label: &str, cmd: &str, params:
                     }
                 }
             }
-            Err(e) => app.ui.status = e.to_string(),
+            Err(e) => app.ui.status.clone_from(e),
         }
-        if phase == Live::Released
-            && let Err(e) = app.session.commit_interaction()
-        {
-            app.ui.status = e.to_string();
+        let commit = if phase == Live::Released { app.session.commit_interaction().map_err(|e| e.to_string()) } else { Ok(()) };
+        if let Err(e) = &commit {
+            app.ui.status.clone_from(e);
         }
         app.sync_views();
+        edit.map(drop).and(commit)
     } else if phase == Live::Released {
-        app.run(cmd, params).ok();
+        app.run(cmd, params).map(drop)
+    } else {
+        setup
     }
 }
 
@@ -1301,21 +1376,72 @@ pub(crate) fn label_or_name(s: &str, built_in: bool) -> &str {
     crate::i18n::label_or_name(crate::i18n::current(), s, built_in)
 }
 
-/// The Session's recent colors (which every paint command feeds) as a wrapping palette named
-/// "Recent Colors"; returns the one clicked, for the caller to apply. A cell drags its color as a
-/// solid paint, which the Swatches panel makes a swatch of.
-pub(crate) fn recent_colors(app: &VectorcraftApp, ui: &mut Ui) -> Option<Color> {
+/// The Session's recent colors (which every paint command feeds) as a wrapping row of swatch cells named
+/// "Recent Colors", at the cell size of the panel's swatch grid, `per_row` cells to a row where the caller takes its
+/// width from its content (a popover) and as many as the width holds otherwise; returns the one clicked, for the caller
+/// to apply. A secondary click must press and release the same cell. A cell is named by its color's values in the
+/// color's own model ([`libraries::own_value`]), also in its tooltip, and drags its color as a solid paint, which the
+/// Swatches panel makes a swatch of.
+pub(crate) fn recent_colors(app: &VectorcraftApp, ui: &mut Ui, per_row: Option<usize>) -> Option<Color> {
     let stored: Vec<Color> = app.session.recent_colors.to_vec();
-    let cells: Vec<(Label, Srgba)> = stored.iter().map(|c| (Label::from(c.to_hex()), srgba(c))).collect();
-    // A colour no cell holds, so no cell shows as picked and every click is a pick.
-    let mut picked = Srgba::BLACK.with_alpha(0.0);
+    let cells: Vec<(Label, Srgba)> = stored.iter().map(|c| (Label::from(libraries::own_value(c)), srgba(c))).collect();
     let dragged = stored.clone();
-    let out = SwatchPalette::new(tl!("Recent Colors"), Bind::bound(&mut picked), &cells)
+    // The row holds no selection between frames, so every click is a pick.
+    let mut current = Selection::default();
+    let mut table = SwatchTable::new(tl!("Recent Colors"), &cells)
         .spacing(SwatchSpacing::Spaced)
-        .drag_payload(move |drag: &ListDrag<usize>| dragged.get(drag.grabbed).map(|c| PanelDrag::paint(Paint::solid(*c))))
-        .show(ui);
+        .activate(ActivateOn::Click)
+        .space(SpaceAction::ActivateLead)
+        .selection(Bind::bound(&mut current))
+        .drag_payload(move |drag: &ListDrag<usize>| dragged.get(drag.grabbed).map(|c| PanelDrag::paint(Paint::solid(*c))));
+    if let Some(n) = per_row {
+        table = table.per_row(n);
+    }
+    // Use the table's actual cell rects, including wrapping and clipping, to match secondary presses and releases.
+    let clip = ui.clip_rect();
+    let mut hits = vec![None; stored.len()];
+    let out = table.show_items(ui, &SwatchRows::new(&cells), &mut |at, cx| {
+        // The drawing pass replaces any rect a measuring pass wrote for this cell.
+        if let Some(hit) = hits.get_mut(*at) {
+            *hit = Some(cx.rect.intersect(clip));
+        }
+        let (name, color) = &cells[*at];
+        Swatch::new(name.clone(), *color).cell().tooltip(name.clone())
+    });
+    let mut picked = out.open;
+    // A table context request checks the press against the table rather than the cell. Remember the cell's index and
+    // original color, so a list changed while the button is down cannot pick a replacement color at the same index.
+    // Recent colors are shared, but a press belongs to the document that was active when it began.
+    let document = app.session.active().map(|st| st.uid);
+    let press_id = ui.scope_id().with(("recent-colors", "secondary-press"));
+    // Measuring passes share the row's ID and input; leave the remembered press for the drawing pass.
+    if !ui.is_sizing_pass() {
+        let mut pressed_on = ui.ctx().data(|d| d.get_temp::<Option<(Option<u64>, usize, Color)>>(press_id)).flatten();
+        for event in ui.input(|i| i.events.clone()) {
+            match event {
+                egui::Event::PointerButton { pos, button: egui::PointerButton::Secondary, pressed, .. } => {
+                    let on_layer = out.response.enabled() && ui.ctx().layer_id_at(pos) == Some(ui.layer_id());
+                    let cell = hits
+                        .iter()
+                        .position(|r| on_layer && r.is_some_and(|r| r.contains(pos)))
+                        .and_then(|at| stored.get(at).map(|c| (document, at, *c)));
+                    if pressed {
+                        pressed_on = cell;
+                    } else if let Some((pressed_document, at, color)) = pressed_on.take()
+                        && cell == Some((pressed_document, at, color))
+                        && out.context == Some(at)
+                    {
+                        picked = picked.or(Some(at));
+                    }
+                }
+                egui::Event::PointerGone | egui::Event::WindowFocused(false) => pressed_on = None,
+                _ => {}
+            }
+        }
+        ui.ctx().data_mut(|d| d.insert_temp(press_id, pressed_on));
+    }
     // The stored color of the cell clicked, in its own model: colors in two models can draw alike.
-    out.picked_swatch.and_then(|i| stored.get(i).copied())
+    picked.and_then(|i| stored.get(i).copied())
 }
 
 /// A colour as command JSON, keeping its model.
@@ -1406,6 +1532,11 @@ pub(crate) fn popover_body<R>(ui: &mut Ui, mut body: impl FnMut(&mut Ui) -> R) -
     let mut out = None;
     Stack::new().pad(Pad::Regular).gap(Gap::Stack).show(ui, |ui, _| out = Some(body(ui)));
     out
+}
+
+/// The active color conversions and registered profile contents used by panel pictures.
+pub(crate) fn color_key() -> u64 {
+    vectorcraft_render::color_settings_key(&vectorcraft_color::cms::active())
 }
 
 #[cfg(test)]
@@ -1642,6 +1773,8 @@ mod tests {
     }
 }
 #[cfg(test)]
+mod tests_access_names;
+#[cfg(test)]
 mod tests_appearance;
 #[cfg(test)]
 mod tests_asset_export;
@@ -1695,6 +1828,8 @@ mod tests_panel_spacing;
 mod tests_plugin_panel;
 #[cfg(test)]
 mod tests_script_console;
+#[cfg(test)]
+mod tests_selected_text;
 #[cfg(test)]
 mod tests_stroke;
 #[cfg(test)]
