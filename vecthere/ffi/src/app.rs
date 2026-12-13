@@ -66,7 +66,7 @@ pub(crate) fn render(inner: &mut Inner, page: u32, scale: f32, max_pixels: u64) 
 /// Most selection marks returned at once (anchors and handles across the selected art).
 const MAX_MARKS: usize = 20_000;
 
-fn pt(p: vectorcraft_geom::Point) -> Value {
+fn pt(p: craft_geom::Point) -> Value {
     json!([p.x, p.y])
 }
 
@@ -88,6 +88,11 @@ fn overlay(inner: &mut Inner) -> Value {
         .overlays(view)
         .into_iter()
         .take(MAX_MARKS)
+        .filter_map(|o| match o {
+            // Nothing is drawn for hover text; the desktop shows it as a tooltip.
+            O::HoverText { .. } => None,
+            o => Some(o),
+        })
         .map(|o| match o {
             O::Marquee(r) => json!({"kind": "marquee", "rect": [r.x0, r.y0, r.x1, r.y1]}),
             O::SelectionMarquee { rect: r, .. } => json!({"kind": "marquee", "rect": [r.x0, r.y0, r.x1, r.y1]}),
@@ -102,6 +107,14 @@ fn overlay(inner: &mut Inner) -> Value {
             O::Highlight { quad, color } => json!({"kind": "highlight", "quad": quad.iter().map(|q| pt(*q)).collect::<Vec<_>>(), "color": format!("#{:02x}{:02x}{:02x}{:02x}", color[0], color[1], color[2], color[3])}),
             O::Swatch { p, color, selected } => json!({"kind": "swatch", "p": pt(p), "color": format!("#{:02x}{:02x}{:02x}{:02x}", color[0], color[1], color[2], color[3]), "selected": selected}),
             O::GridLine { a, b, color } => json!({"kind": "gridLine", "a": pt(a), "b": pt(b), "color": format!("#{:02x}{:02x}{:02x}{:02x}", color[0], color[1], color[2], color[3])}),
+            // The shared and many-object outlines reach the front end as the plain paths it draws.
+            O::SharedPath { path, color, width, dash } => json!({"kind": "path", "d": path.to_svg(), "color": rgb(color), "width": width, "dashed": dash.is_some()}),
+            O::Outlines { paths, color, .. } => {
+                let d = paths.iter().map(|p| p.to_svg()).collect::<Vec<_>>().join(" ");
+                json!({"kind": "path", "d": d, "color": rgb(color), "width": 1.0, "dashed": false})
+            }
+            O::GridSnapGuide { a, b, color } => json!({"kind": "line", "a": pt(a), "b": pt(b), "color": rgb(color), "dashed": true}),
+            O::HoverText { .. } => Value::Null,
         })
         .collect();
     let mut selection = Vec::new();
