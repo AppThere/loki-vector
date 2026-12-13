@@ -17,10 +17,11 @@ panic = "unwind" # the FFI layer catches panics at the boundary
 
 # Mirrors the non-egui patches in the repository root Cargo.toml; keep in step.
 [patch.crates-io]
-hayro-syntax = { git = "https://github.com/storytold/craft-libs", rev = "9be9a63782298ab59cd9b7a42ee9cba4f42a5ccb" }
-hayro-interpret = { git = "https://github.com/storytold/craft-libs", rev = "9be9a63782298ab59cd9b7a42ee9cba4f42a5ccb" }
-hayro-jbig2 = { git = "https://github.com/storytold/craft-libs", rev = "9be9a63782298ab59cd9b7a42ee9cba4f42a5ccb" }
-hayro-cmap = { git = "https://github.com/storytold/craft-libs", rev = "9be9a63782298ab59cd9b7a42ee9cba4f42a5ccb" }
-hayro-postscript = { git = "https://github.com/storytold/craft-libs", rev = "9be9a63782298ab59cd9b7a42ee9cba4f42a5ccb" }
-krilla = { git = "https://github.com/storytold/craft-libs", rev = "9be9a63782298ab59cd9b7a42ee9cba4f42a5ccb" }
-linesweeper = { git = "https://github.com/storytold/craft-libs", rev = "481f66d287b2a06845f3667a19daf35f0fe958ed" }
+hayro-syntax = { git = "https://github.com/storytold/craft-libs", rev = "22334cf00f062aa4a34d8a4a26257e4397f46cb7" }
+hayro-interpret = { git = "https://github.com/storytold/craft-libs", rev = "22334cf00f062aa4a34d8a4a26257e4397f46cb7" }
+hayro-jbig2 = { git = "https://github.com/storytold/craft-libs", rev = "22334cf00f062aa4a34d8a4a26257e4397f46cb7" }
+hayro-cmap = { git = "https://github.com/storytold/craft-libs", rev = "22334cf00f062aa4a34d8a4a26257e4397f46cb7" }
+hayro-postscript = { git = "https://github.com/storytold/craft-libs", rev = "22334cf00f062aa4a34d8a4a26257e4397f46cb7" }
+krilla = { git = "https://github.com/storytold/craft-libs", rev = "22334cf00f062aa4a34d8a4a26257e4397f46cb7" }
+linesweeper = { git = "https://github.com/storytold/craft-libs", rev = "22334cf00f062aa4a34d8a4a26257e4397f46cb7" }
+skrifa = { git = "https://github.com/storytold/craft-libs", rev = "22334cf00f062aa4a34d8a4a26257e4397f46cb7" }

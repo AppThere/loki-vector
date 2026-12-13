@@ -105,7 +105,8 @@ fn the_options_bar_sets_the_paint_and_weight_of_new_art() {
     assert_eq!(r["ok"], true, "{r}");
     let d = call(s, "document.inspect", None)["result"].clone();
     let id = d["selection"][0].as_u64().expect("the new stroke is selected");
-    let node = d["layers"][0]["children"].as_array().unwrap().iter().find(|n| n["id"].as_u64() == Some(id)).expect("the stroke is in the layer").clone();
+    let node =
+        d["layers"][0]["children"].as_array().unwrap().iter().find(|n| n["id"].as_u64() == Some(id)).expect("the stroke is in the layer").clone();
     assert_eq!((node["stroke"].as_str(), node["strokeWidth"].as_f64()), (Some("#cc2200"), Some(7.5)), "the brush stroke: {node}");
     // None is a paint too.
     exec(s, "paint.setFill", serde_json::json!({"none": true}));
@@ -164,13 +165,25 @@ fn a_press_moved_onto_a_handle_scales_and_one_in_the_rotate_zone_turns() {
     call(s, "loki.viewport", Some(r#"{"zoom":1}"#));
     let bounds = |s| call(s, "document.inspect", None)["result"]["selectionBounds"].clone();
     // Bottom-right handle (200,150) dragged by (+50,+50).
-    let r = call(s, "ui.pointer", Some(r#"{"events":[{"kind":"down","x":200,"y":150},{"kind":"drag","x":225,"y":175},{"kind":"drag","x":250,"y":200},{"kind":"up","x":250,"y":200}]}"#));
+    let r = call(
+        s,
+        "ui.pointer",
+        Some(
+            r#"{"events":[{"kind":"down","x":200,"y":150},{"kind":"drag","x":225,"y":175},{"kind":"drag","x":250,"y":200},{"kind":"up","x":250,"y":200}]}"#,
+        ),
+    );
     assert_eq!(r["ok"], true, "{r}");
     let b = bounds(s);
     assert_eq!((b["width"].as_f64(), b["height"].as_f64()), (Some(150.0), Some(100.0)), "{b}");
     // Just outside the top-left corner (100,100), 11 px along the diagonal: a rotate, not a scale or a move.
     let before = call(s, "document.inspect", None)["result"]["selectionRotation"].as_f64().unwrap();
-    call(s, "ui.pointer", Some(r#"{"events":[{"kind":"down","x":92,"y":92},{"kind":"drag","x":110,"y":70},{"kind":"drag","x":130,"y":60},{"kind":"up","x":130,"y":60}]}"#));
+    call(
+        s,
+        "ui.pointer",
+        Some(
+            r#"{"events":[{"kind":"down","x":92,"y":92},{"kind":"drag","x":110,"y":70},{"kind":"drag","x":130,"y":60},{"kind":"up","x":130,"y":60}]}"#,
+        ),
+    );
     let after = call(s, "document.inspect", None)["result"]["selectionRotation"].as_f64().unwrap();
     assert!((after - before).abs() > 5.0, "the rotate zone did not turn the selection: {before} -> {after}");
     unsafe { loki_session_free(s) };
