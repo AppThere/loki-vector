@@ -32,9 +32,10 @@ pub(super) fn arrange(s: &mut Session, how: Arrange) -> Result<Value> {
             }
         }
         for (par, mut group) in by_parent {
-            // In a clip group or a clipping layer the bottom child is the clipping path: it stays
-            // there, and the art above it never goes below it (#3188).
-            let floor = usize::from(par.and_then(|p| d.node(p)).is_some_and(vectorcraft_doc::Node::clips));
+            // In a clip group or a clipping layer the bottom child is the clipping path, and in a
+            // Shaper Group it is the group's original shapes: it stays there, and the art above it
+            // never goes below it (#3188).
+            let floor = usize::from(par.and_then(|p| d.node(p)).is_some_and(|n| n.clips() || n.extras().shaper.is_some()));
             if floor > 0 {
                 group.retain(|id| d.position(*id).is_some_and(|(_, idx, _)| idx >= floor));
             }
@@ -146,7 +147,7 @@ pub(super) fn new_group(s: &mut Session, p: &Value) -> Result<Value> {
         let clips = d.node(parent).is_some_and(Node::clips);
         let index = if clips { index.max(1) } else { index };
         let node = if compound {
-            Node::new(gid, NodeKind::Compound { children: Vec::new(), rule: vectorcraft_geom::FillRule::NonZero })
+            Node::new(gid, NodeKind::Compound { children: Vec::new(), rule: craft_geom::FillRule::NonZero })
         } else {
             Node::group(gid, Vec::new())
         };
@@ -416,7 +417,7 @@ pub(super) fn isolate(s: &mut Session, p: &Value) -> Result<Value> {
         crate::cmd::distortcmds::finish_edit_text(st, prev);
     }
     let st = s.doc_mut()?;
-    st.isolation = Some(isolation);
+    st.choose_isolation(Some(isolation));
     st.selection.clear();
     // New art on a locked artboard, now deselected, is protected.
     st.sync_new_art();
@@ -459,7 +460,7 @@ pub(super) fn exit_isolation(s: &mut Session, p: &Value) -> Result<Value> {
         let left = add_drawn_live_paint(s, inner, Some(layer))?.unwrap_or(inner);
         let st = s.doc_mut()?;
         crate::cmd::distortcmds::finish_edit_text(st, inner);
-        st.isolation = Some(layer);
+        st.choose_isolation(Some(layer));
         st.selection.set([left]);
         st.selections = st.selections.wrapping_add(1);
         st.revision += 1;
@@ -506,6 +507,7 @@ pub(super) fn exit_isolation(s: &mut Session, p: &Value) -> Result<Value> {
         st.protect_locked_artboards(&[], &Default::default(), None);
     }
     let st = s.doc_mut()?;
+    st.choose_isolation(st.isolation);
     st.revision += 1;
     ok()
 }

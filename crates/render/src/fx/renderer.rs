@@ -1,13 +1,13 @@
-use super::bounds::{cull_bounds, dotted, drawn_box, effected_path_carrying, node_bezpath, rasterize_stage};
+use super::bounds::{cull_bounds, dotted, drawn_bounds, drawn_box, effected_path_carrying, node_bezpath, rasterize_stage};
 use super::entries::{Content, Drawn, FX_RASTER_BUDGET, FxGeom, Inputs, ItemGeom, Kept, KeptImage, Made, Reads, Shadow, ShadowEntry};
 use super::pixels::FilterReach;
 use super::predicates::{evaluates_live, is_container, rasterize_bounds, reads_outside, shifted};
 use super::raster::{
-    DRAG_PIXEL_BUDGET, MAX_RASTERIZE, PIXEL_BUDGET, ViewCrop, content_changing, doc_raster_ppi, image_size, linear_key, pan_margin, pcolor,
-    shade_filter, shadow_filter, silhouette,
+    DRAG_PIXEL_BUDGET, MAX_RASTERIZE, PIXEL_BUDGET, ViewCrop, content_changing, doc_raster_ppi, effect_paint, effect_rgb, image_size, linear_key,
+    pan_margin, shade_filter, shadow_filter, silhouette,
 };
 use super::{
-    Affine, Arc, BezPath, FillRule, Frame, GeomContext, Ink, Node, NodeKind, RasterFx, Rect, RenderContext, Renderer, Shape, SymbolBoxes, Vec2,
+    Affine, Arc, BezPath, FillRule, Frame, GeomContext, Node, NodeKind, RasterFx, Rect, RenderContext, Renderer, Shape, SymbolBoxes, Vec2,
     blend_mode, effects, fill_rule, peniko,
 };
 
@@ -70,14 +70,18 @@ impl Renderer {
             _ => return None,
         };
         let linear = linear_key(f.view);
-        let key = (n as *const Node as usize, i, f.ink);
+        let key = (n as *const Node as usize, i, f.ink, f.raster_neutral_marks(n));
         let stamp = self.stamp;
         let interacting = f.opts.interacting;
         // What the silhouette reads: as the raster kept for `n` found it, else found now.
         let reads = self.shadows.get(&key).filter(|e| e.node.is(n)).map_or_else(|| Reads::of(n), |e| e.inputs.reads);
         let inputs = self.raster_inputs(f, n, reads);
         let exact = |e: &ShadowEntry| {
-            e.linear == linear && e.node.is(n) && e.inputs == inputs && (interacting || !e.moved) && e.view.is_none_or(|v| v.serves(f.view, screen))
+            e.linear == linear
+                && e.node.is(n)
+                && e.inputs == inputs
+                && (interacting || !e.moved)
+                && e.view.is_none_or(|v| v.serves(f.view, screen, f.exact_pans))
         };
         if interacting && !self.shadows.get(&key).is_some_and(exact) {
             self.move_shadow(f, n, key, fx, reach + Vec2::new(dx, dy), owner, &inputs, paint);
@@ -148,7 +152,7 @@ impl Renderer {
                 // Art is culled against the raster's own area: members of a group outside the view cast their shadows in it.
                 let visible = view.inverse().transform_rect_bbox(Rect::new(0.0, 0.0, f64::from(w), f64::from(h)));
                 let ink = darkness.map_or(f.ink, |d| f.ink.darkened(d));
-                let crop = Frame { mt: false, view, visible, ink, ..*f };
+                let crop = Frame { mt: false, exact_pans: true, view, visible, ink, ..*f };
                 let before = self.stats.moved;
                 let decoded = crate::paint::decode_failures();
                 let outer_image_left_out = self.image_left_out.replace(false);
@@ -196,7 +200,7 @@ impl Renderer {
                     let mut a: Vec<f32> = pm.data().iter().map(|p| if solid && p.a > 0 { 255.0 } else { p.a as f32 }).collect();
                     effects::pixel::dilate_plane(&mut a, wu, hu, grow / f.px / scale);
                     effects::pixel::blur_plane(&mut a, wu, hu, sigma);
-                    let [cr, cg, cb] = f.ink.rgb(&color);
+                    let [cr, cg, cb] = effect_rgb(f, color);
                     let tint = |v: f32, ch: f32| (v * ch).round().clamp(0.0, 255.0) as u8;
                     for (px, av) in pm.data_mut().iter_mut().zip(&a) {
                         let al = (av * opacity).clamp(0.0, 255.0);
@@ -252,8 +256,11 @@ impl Renderer {
         f: &Frame,
         fx: &RasterFx,
         reach: Rect,
+        only_effect: bool,
         paint: &mut dyn FnMut(&mut Self, &mut RenderContext, &Frame),
     ) {
+        use vectorcraft_doc::color::BlendMode;
+
         let (mode, opacity, dx, dy, blur, color, darkness) = match fx {
             RasterFx::DropShadow { mode, opacity, dx, dy, blur, color, darkness } => (*mode, *opacity, *dx, *dy, *blur, *color, *darkness),
             RasterFx::OuterGlow { mode, opacity, blur, color } => (*mode, *opacity, 0.0, 0.0, *blur, *color, None),
@@ -261,14 +268,16 @@ impl Renderer {
         };
         let filter = match darkness {
             Some(_) => shade_filter(blur),
-            None => shadow_filter(0.0, 0.0, blur, pcolor(f.ink, &color)),
+            None => shadow_filter(0.0, 0.0, blur, effect_paint(f, color)),
         };
         // The offset moves the content rather than the filter: vello_cpu drops layer content
         // that lies entirely outside the viewport before filtering.
         let reach = reach + Vec2::new(dx, dy);
+        let plain = matches!(mode, BlendMode::Normal | BlendMode::Multiply) && matches!(fx, RasterFx::DropShadow { darkness: None, .. });
+        let reach = if only_effect && plain { FilterReach::PlainDropShadow(reach) } else { FilterReach::Spreads(reach) };
         #[cfg(test)]
         note_silhouette();
-        self.with_filters(ctx, f, FilterReach::Spreads(reach), blur, Some((mode, opacity)), |r, c, fr, comp| {
+        self.with_filters(ctx, f, reach, blur, Some((mode, opacity)), |r, c, fr, comp| {
             c.set_transform(fr.view);
             c.push_layer(None, comp.map(|m| blend_mode(m.0)), comp.map(|m| m.1), None, Some(filter));
             let ink = darkness.map_or(fr.ink, |d| fr.ink.darkened(d));
@@ -291,7 +300,7 @@ impl Renderer {
         &mut self,
         f: &Frame,
         n: &Node,
-        key: (usize, usize, Ink),
+        key: crate::frame::RasterKey,
         fx: &RasterFx,
         reach: Rect,
         owner: Option<&Arc<Node>>,
@@ -303,8 +312,8 @@ impl Renderer {
             _ => (0.0, 0.0, false),
         };
         let (linear, stamp, size) = (linear_key(f.view), self.stamp, reach.size());
-        let fits = |k: &(usize, usize, Ink), e: &ShadowEntry| {
-            (k.1, k.2) == (key.1, key.2)
+        let fits = |k: &crate::frame::RasterKey, e: &ShadowEntry| {
+            (k.1, k.2, k.3) == (key.1, key.2, key.3)
                 && e.stamp < stamp
                 && e.linear == linear
                 && e.view.is_none()
@@ -328,7 +337,7 @@ impl Renderer {
             RasterFx::DropShadow { darkness: Some(d), .. } => f.ink.darkened(*d),
             _ => f.ink,
         };
-        let crop = Frame { mt: false, view, visible, ink, ..*f };
+        let crop = Frame { mt: false, exact_pans: true, view, visible, ink, ..*f };
         self.inside_layer(|r| paint(r, &mut off, &shifted(&crop, dx, dy)));
         off.flush();
         let mut pm = vello_cpu::Pixmap::new(w, h);
@@ -451,7 +460,7 @@ impl Renderer {
             return;
         }
         if f.opts.outline {
-            self.hairline(ctx, f, g, [0, 0, 0, 255]);
+            self.outline_shape(ctx, f, g, rule);
             return;
         }
         let gctx = GeomContext { doc: Some(f.symbols.document()), ..GeomContext::of(paints) };
@@ -463,12 +472,14 @@ impl Renderer {
         let bounds = rasterize_bounds(f.symbols, n, &rfx);
         // Under Rasterize the content reaches as far as its fills' and strokes' raster effects paint.
         let reach = bounds.map_or(reach, |b| reach.union(b));
+        // Object filters also cover paint moved or spread by fill and stroke effects.
+        let reach = if rfx.is_empty() { reach } else { drawn_bounds(f.symbols, n).map_or(reach, |b| reach.union(b)) };
         // One of several placements of a path's Rasterize image ([`Self::draw_staged`]).
         let placement = self.fx_placement.take();
         let (slot, kept) = placement.as_ref().map_or((0, None), |(slot, kept)| (*slot, Some(&**kept)));
         let content = Content { node: n, owner: None, cache: Some(slot), reach, object: reach, outline: Some((g, rule)), bounds, kept };
         let mut items = items;
-        self.raster_fx(ctx, f, &content, &rfx, &mut |r, c, fr| r.paint_items(c, fr, paints, g, rule, &gctx, items.as_deref_mut()));
+        self.raster_fx(ctx, f, &content, &rfx, rfx.len() == 1, &mut |r, c, fr| r.paint_items(c, fr, paints, g, rule, &gctx, items.as_deref_mut()));
         ctx.set_transform(Affine::IDENTITY);
     }
 
@@ -481,8 +492,26 @@ impl Renderer {
         if !f.opts.outline && (opacity < 1.0 || a.blend != vectorcraft_doc::color::BlendMode::Normal || a.isolate) {
             let blends = self.blends_through(a);
             let bounds = if blends { self.frame_bounds_of(f, a) } else { None };
-            let comp = crate::group::Composite { blend: a.blend, opacity, isolated: a.isolate, blends, bounds, ..Default::default() };
+            let comp = crate::group::Composite {
+                blend: a.blend,
+                editor_marks: f.editor_probe.is_some() && crate::proof::raster_can_hold_editor_marks(f, a),
+                opacity,
+                isolated: a.isolate,
+                blends,
+                bounds,
+                ..Default::default()
+            };
             self.group(ctx, f, comp, &mut |r, c, fr| r.draw_object_fx_art(c, fr, a, cache));
+        } else if f.opts.outline {
+            // In Outline view, the glyph outlines that effects make of the live type in `a` draw
+            // filled, as the type does ([`Self::draw_node`]).
+            let outer = self.outline_type_ids.len();
+            // A copy whose converted type is marked as such is made, and its art evaluated, again
+            // each frame.
+            let retagged = outline_type_art(f.symbols, a, &mut self.outline_type_ids);
+            let (a, cache) = retagged.as_ref().map_or((a, cache), |r| (r, false));
+            self.draw_object_fx_art(ctx, f, a, cache);
+            self.outline_type_ids.truncate(outer);
         } else {
             self.draw_object_fx_art(ctx, f, a, cache);
         }
@@ -527,7 +556,19 @@ impl Renderer {
         if let Some(proof) = separations
             && previous.as_ref().is_none_or(|previous| !Arc::ptr_eq(previous, &art))
         {
-            let made = crate::proof::generated_black(f.doc, proof, &art);
+            // Symbol effects outline their type before drawing, so live foreground
+            // restoration cannot reach it. Evaluate from source inks before separating.
+            let source = f.unseparated.and_then(|doc| {
+                matches!(a.kind, NodeKind::SymbolInstance { .. }).then(|| f.unseparated_node(a.id).map(|source| (doc, source))).flatten()
+            });
+            let made = match source {
+                Some((doc, source)) => {
+                    let symbols = doc.symbol_boxes().quick();
+                    let original = self.make_fx_art(&symbols, &Arc::new(source.clone()));
+                    crate::proof::generated_colors(doc, f.opts, &original)
+                }
+                None => crate::proof::generated_black(f.doc, proof, &art),
+            };
             if !Arc::ptr_eq(&made, &art) {
                 if let Some((_, bounds)) = self.three_d_bounds.remove(&(Arc::as_ptr(&art) as usize)) {
                     self.three_d_bounds.insert(Arc::as_ptr(&made) as usize, (Arc::downgrade(&made), bounds));
@@ -541,6 +582,24 @@ impl Renderer {
                 art = made;
             }
         }
+        // Restore COLR foregrounds from source paints after the same live adjustments,
+        // including adjustments inherited from a containing group or symbol instance.
+        let original = f.unseparated.and_then(|doc| {
+            let source = f.unseparated_node(a.id)?;
+            let outer = matches!(source.kind, NodeKind::SymbolInstance { .. }).then(|| effects::color_map(&source.appearance.effects)).flatten();
+            let source = match &source.kind {
+                NodeKind::SymbolInstance { symbol, .. } => {
+                    let definition = doc.symbols.iter().find(|s| s.name == *symbol)?;
+                    crate::brush_fx::instance_art(&definition.art, source)
+                }
+                _ => source.clone(),
+            };
+            effects::adjust(&source, outer.as_ref(), &|name| effects::addons::duotone::swatch_kind(doc, name), &mut |_, _| None, &|key| {
+                doc.images.contains_key(key)
+            })
+        });
+        let frame = Frame { unseparated_art: original.as_ref().or(f.unseparated_art), ..*f };
+        let f = &frame;
         // Art the cache did not keep is made again in the next frame.
         let kept = cache && self.fx_arts.get(&(Arc::as_ptr(a) as usize), self.stamp).is_some_and(|e| Arc::ptr_eq(&e.1, &art));
         let outer = self.made_again;
@@ -580,7 +639,7 @@ impl Renderer {
                     bounds,
                     kept: None,
                 };
-                self.raster_fx(ctx, f, &content, &rfx, &mut |r, c, fr| r.draw_fx_art(c, fr, a, &art));
+                self.raster_fx(ctx, f, &content, &rfx, rfx.len() == 1, &mut |r, c, fr| r.draw_fx_art(c, fr, a, &art));
                 ctx.set_transform(Affine::IDENTITY);
             }
             _ => self.draw_fx_art(ctx, f, a, &art),
@@ -741,7 +800,9 @@ impl Renderer {
         // Whether the art is a 3D effect's ([`Self::three_d_art_bounds`]).
         let mut three_d = false;
         let symbol = match &a.kind {
-            NodeKind::SymbolInstance { symbol, .. } => symbols.symbol(symbol).map(|s| crate::brush_fx::instance_art(&s.art, a)),
+            NodeKind::SymbolInstance { symbol, .. } => {
+                symbols.symbol(symbol).map(|s| converted_type_marked(symbols, crate::brush_fx::instance_art(&s.art, a)))
+            }
             _ => None,
         };
         let container = is_container(a);
@@ -807,6 +868,9 @@ impl Renderer {
     /// Draw `art`, the art [`Self::fx_art`] made for `a`. Type art that `fx_arts` keeps for `a` is
     /// drawn as `fx_owner`, so [`Self::draw_text`] takes its glyph geometry from `texts`.
     fn draw_fx_art(&mut self, ctx: &mut RenderContext, f: &Frame, a: &Arc<Node>, art: &Arc<Node>) {
+        if f.opts.shadows_only {
+            return;
+        }
         let kept =
             matches!(art.kind, NodeKind::Text(_)) && self.fx_arts.get(&(Arc::as_ptr(a) as usize), self.stamp).is_some_and(|e| Arc::ptr_eq(&e.1, art));
         if !kept {
@@ -855,6 +919,7 @@ impl Renderer {
         f: &Frame,
         content: &Content,
         rfx: &[RasterFx],
+        only_effect: bool,
         paint: &mut dyn FnMut(&mut Self, &mut RenderContext, &Frame),
     ) {
         if !rfx.is_empty() && f.reject_patch() {
@@ -958,7 +1023,7 @@ impl Renderer {
                     bounds: spread,
                     kept: content.kept.filter(|_| split == at),
                 };
-                self.raster_fx(ctx, f, &outer, after, &mut |r, c, fr| r.raster_fx(c, fr, &inner, before, paint));
+                self.raster_fx(ctx, f, &outer, after, false, &mut |r, c, fr| r.raster_fx(c, fr, &inner, before, false, paint));
                 // The image made on its own grid is the one the other placements draw.
                 if let (Some(shared), Some(kept)) = (placements, &kept)
                     && shared.image.borrow().is_none()
@@ -969,6 +1034,11 @@ impl Renderer {
                 return;
             }
         }
+        // Shadows alone: the silhouettes they are cast by still draw everything.
+        let shadows_only = f.opts.shadows_only.then_some(f);
+        let opts = shadows_only.map(|f| crate::RenderOptions { shadows_only: false, ..f.opts.clone() });
+        let whole = opts.as_ref().map(|opts| Frame { opts, ..*f });
+        let f = whole.as_ref().unwrap_or(f);
         let reach = content.reach;
         // The `Arc` drawn: the caller's, or the node `draw_arc` is drawing.
         let owner = content.owner.cloned().or_else(|| self.fx_owner.clone().filter(|o| std::ptr::eq(&**o, content.node)));
@@ -1002,7 +1072,7 @@ impl Renderer {
                                 r.stats.moved += usize::from(s.moved);
                                 r.draw_shadow(c, s, to);
                             }
-                            None => r.draw_shadow_filter(c, fr, fx, reach, paint),
+                            None => r.draw_shadow_filter(c, fr, fx, reach, false, paint),
                         }
                     }
                     paint(r, c, fr);
@@ -1019,8 +1089,12 @@ impl Renderer {
         for (fx, s) in made.iter().rev() {
             match s {
                 Some(s) => self.draw_shadow(ctx, s, Affine::IDENTITY),
-                None => self.draw_shadow_filter(ctx, f, fx, reach, paint),
+                None => self.draw_shadow_filter(ctx, f, fx, reach, only_effect, paint),
             }
+        }
+        if let Some(f) = shadows_only {
+            // Then those that the content paints below its art.
+            return paint(self, ctx, f);
         }
         // The content itself (blurred / feathered / filtered), on its pixels: a filter layer's blur
         // works on a coarser grid tied to the canvas, so the blurred art shifted by up to a pixel
@@ -1037,22 +1111,26 @@ impl Renderer {
         let pixels = matches!(content.node.kind, NodeKind::Image(_));
         for fx in rfx {
             let RasterFx::InnerGlow { mode, opacity, blur, color, center } = fx else { continue };
-            let filter = shadow_filter(0.0, 0.0, *blur, pcolor(f.ink, color));
-            if pixels {
-                self.with_filters(ctx, f, FilterReach::Clipped(g.bounding_box()), *blur, Some((*mode, *opacity)), |r, c, fr, comp| {
-                    if let Some((m, o)) = comp {
-                        c.set_transform(Affine::IDENTITY);
-                        c.push_layer(None, Some(blend_mode(m)), Some(o), None, None);
-                    }
-                    c.set_transform(fr.view);
-                    c.set_fill_rule(fill_rule(rule));
-                    c.push_clip_layer(g);
-                    c.push_layer(None, None, None, None, Some(filter));
+            if *opacity == 0.0 {
+                continue;
+            }
+            let filter = shadow_filter(0.0, 0.0, *blur, effect_paint(f, *color));
+            // Composite against the destination outside the isolated, full-resolution clip.
+            // Only the source filter goes offscreen: reducing the destination outline can erase
+            // a tiny but painted shape when a large blur forces a coarse raster (#8587).
+            ctx.set_transform(Affine::IDENTITY);
+            ctx.push_layer(None, Some(blend_mode(*mode)), Some(*opacity), None, None);
+            ctx.set_transform(f.view);
+            ctx.set_fill_rule(fill_rule(rule));
+            ctx.push_clip_layer(g);
+            self.with_filters(ctx, f, FilterReach::Clipped(g.bounding_box()), *blur, None, |r, c, fr, _| {
+                c.set_transform(fr.view);
+                c.push_layer(None, None, None, None, Some(filter));
+                c.set_paint(peniko::Color::BLACK);
+                if pixels {
                     if !*center {
                         // Everything around the visible pixels, so the glow bleeds in from their edges.
                         let pad = blur * 2.0 + 4.0 * fr.px;
-                        c.set_transform(fr.view);
-                        c.set_paint(peniko::Color::BLACK);
                         c.fill_rect(&g.bounding_box().inflate(pad, pad));
                         c.push_layer(None, Some(peniko::BlendMode::new(peniko::Mix::Normal, peniko::Compose::DestOut)), None, None, None);
                     }
@@ -1061,31 +1139,7 @@ impl Renderer {
                     if !*center {
                         c.pop_layer();
                     }
-                    c.pop_layer();
-                    // Only where the image shows, as much as it shows.
-                    c.push_layer(None, Some(peniko::BlendMode::new(peniko::Mix::Normal, peniko::Compose::DestIn)), None, None, None);
-                    paint(r, c, fr);
-                    c.pop_layer();
-                    c.pop_layer();
-                    if comp.is_some() {
-                        c.pop_layer();
-                    }
-                });
-                continue;
-            }
-            self.with_filters(ctx, f, FilterReach::Clipped(g.bounding_box()), *blur, Some((*mode, *opacity)), |_, c, fr, comp| {
-                // The blend layer goes outside the clip: a clip layer is isolated, so a blend
-                // inside it would mix with nothing instead of the content below.
-                if let Some((m, o)) = comp {
-                    c.set_transform(Affine::IDENTITY);
-                    c.push_layer(None, Some(blend_mode(m)), Some(o), None, None);
-                }
-                c.set_transform(fr.view);
-                c.set_fill_rule(fill_rule(rule));
-                c.push_clip_layer(g);
-                c.push_layer(None, None, None, None, Some(filter));
-                c.set_paint(peniko::Color::BLACK);
-                if *center {
+                } else if *center {
                     c.set_fill_rule(fill_rule(rule));
                     c.fill_path(g);
                 } else {
@@ -1097,11 +1151,17 @@ impl Renderer {
                     c.fill_path(&inv);
                 }
                 c.pop_layer();
-                c.pop_layer();
-                if comp.is_some() {
-                    c.pop_layer();
-                }
             });
+            if pixels {
+                // Mask only this isolated glow, never the base image or the canvas. The image's
+                // alpha is painted again on the destination grid, even when the source was coarse.
+                ctx.set_transform(Affine::IDENTITY);
+                ctx.push_layer(None, Some(peniko::BlendMode::new(peniko::Mix::Normal, peniko::Compose::DestIn)), None, None, None);
+                self.inside_layer(|r| paint(r, ctx, f));
+                ctx.pop_layer();
+            }
+            ctx.pop_layer();
+            ctx.pop_layer();
         }
     }
 }
@@ -1122,6 +1182,104 @@ pub(super) fn carried(n: &Node, carry: &effects::Carry) -> Option<Arc<Node>> {
     })
 }
 
+/// Add to `out` the ids of the live type in `n`, its members and the art of the symbols its
+/// instances show, and return the object to draw for `n` in Outline view. Generated art (an
+/// Intertwine group's copies, a symbol's art) can give live type and a group of type converted to
+/// outlines the same id. The groups of converted type in `n` and its members that share an id
+/// with live type are then marked as converted type ([`vectorcraft_doc::NodeExtras::converted_type`])
+/// in a copy of `n` that is returned: they draw hollow, while the glyph outlines that effects make
+/// of the live type draw filled. Every object keeps its id, so the random moves and other results
+/// that effects seed with an object's id stay as they are in Preview. When `n` is a symbol
+/// instance, its symbol's art is marked in the copy that its effects are made from
+/// ([`converted_type_marked`]), and `None` is returned. Live type whose id a group of converted
+/// type in the art of another symbol also has is left out of `out`, and its glyph outlines draw
+/// hollow.
+pub(crate) fn outline_type_art(symbols: &SymbolBoxes<'_>, n: &Arc<Node>, out: &mut Vec<vectorcraft_doc::NodeId>) -> Option<Arc<Node>> {
+    let mut ids = TypeIds::default();
+    let shown = match &n.kind {
+        NodeKind::SymbolInstance { symbol, .. } => symbols.symbol(symbol),
+        _ => None,
+    };
+    match shown {
+        Some(s) => {
+            ids.seen.insert(s.name.as_str());
+            type_ids(symbols, &s.art, false, &mut ids);
+        }
+        None => type_ids(symbols, n, false, &mut ids),
+    }
+    out.extend(ids.live.iter().copied().filter(|id| !ids.outlined_in_symbols.contains(id)));
+    if shown.is_some() || !ids.live.iter().any(|id| ids.outlined.contains(id)) {
+        return None;
+    }
+    let live: std::collections::HashSet<_> = ids.live.iter().copied().collect();
+    let mut art = (**n).clone();
+    mark_converted_type(&mut art, &live);
+    Some(Arc::new(art))
+}
+
+/// `art`, a symbol instance's copy of its symbol's art, with the groups of converted type in it
+/// that share an id with live type in it marked as converted type ([`outline_type_art`]). The
+/// marks are read only in Outline view.
+pub(crate) fn converted_type_marked(symbols: &SymbolBoxes<'_>, mut art: Node) -> Node {
+    let mut ids = TypeIds::default();
+    type_ids(symbols, &art, false, &mut ids);
+    if ids.live.iter().any(|id| ids.outlined.contains(id)) {
+        let live: std::collections::HashSet<_> = ids.live.iter().copied().collect();
+        mark_converted_type(&mut art, &live);
+    }
+    art
+}
+
+/// Mark the groups of converted type in `n` and its members whose id is in `live` as converted
+/// type ([`outline_type_art`]).
+fn mark_converted_type(n: &mut Node, live: &std::collections::HashSet<vectorcraft_doc::NodeId>) {
+    if matches!(n.kind, NodeKind::Text(_) | NodeKind::SymbolInstance { .. }) {
+        return;
+    }
+    if n.extras().type_outlines && live.contains(&n.id) {
+        n.extras_mut().converted_type = true;
+    }
+    for c in n.children_mut().into_iter().flatten() {
+        mark_converted_type(Arc::make_mut(c), live);
+    }
+}
+
+/// The ids [`outline_type_art`] reads.
+#[derive(Default)]
+struct TypeIds<'a> {
+    /// Live type.
+    live: Vec<vectorcraft_doc::NodeId>,
+    /// Groups of type converted to outlines ([`vectorcraft_doc::NodeExtras::type_outlines`]) in
+    /// the object and its members.
+    outlined: std::collections::HashSet<vectorcraft_doc::NodeId>,
+    /// Groups of type converted to outlines in the art of the symbols the object's instances show.
+    outlined_in_symbols: std::collections::HashSet<vectorcraft_doc::NodeId>,
+    /// The symbols whose art has been read: each is read once.
+    seen: std::collections::HashSet<&'a str>,
+}
+
+/// Add the ids of `n` to `ids`, `in_symbol` when `n` is in a symbol's art.
+fn type_ids<'a>(symbols: &SymbolBoxes<'a>, n: &Node, in_symbol: bool, ids: &mut TypeIds<'a>) {
+    match &n.kind {
+        NodeKind::Text(_) => ids.live.push(n.id),
+        NodeKind::SymbolInstance { symbol, .. } => {
+            if let Some(s) = symbols.symbol(symbol)
+                && ids.seen.insert(s.name.as_str())
+            {
+                type_ids(symbols, &s.art, true, ids);
+            }
+        }
+        _ => {
+            if n.extras().type_outlines {
+                if in_symbol { &mut ids.outlined_in_symbols } else { &mut ids.outlined }.insert(n.id);
+            }
+            for c in n.children().into_iter().flatten() {
+                type_ids(symbols, c, in_symbol, ids);
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1133,7 +1291,7 @@ mod tests {
     /// so the drop shadow before it is drawn with its own offset and blur, as the art stays.
     #[test]
     fn a_path_paints_from_the_transforms_that_moved_it() {
-        use vectorcraft_geom::{Anchor, PathData, Point, SubPath};
+        use craft_geom::{Anchor, PathData, Point, SubPath};
         let anchors = (0..=30_000)
             .map(|i| {
                 let x = 2.0 * f64::from(i);
@@ -1172,7 +1330,16 @@ mod tests {
         let opts = RenderOptions::default();
         let frame = Frame {
             mt: false,
+            exact_pans: true,
             patch: None,
+            neutral_editor_marks: false,
+            editor_reference: 255,
+            unseparated_art: None,
+            editor_marks: None,
+            unseparated: None,
+            blended_editor_marks: None,
+            editor_probe: None,
+            blending_editor_marks: false,
             doc: &doc,
             symbols: &symbols,
             view: Affine::IDENTITY,
@@ -1180,7 +1347,7 @@ mod tests {
             px: 1.0,
             opts: &opts,
             hidden_inputs: Frame::hidden_inputs(&opts),
-            ink: Ink::Display,
+            ink: crate::Ink::Display,
             output: Affine::IDENTITY,
             plates: None,
         };
@@ -1189,7 +1356,7 @@ mod tests {
         let fx =
             RasterFx::DropShadow { mode: BlendMode::Normal, opacity: 0.5, dx: 40.0, dy: 0.0, blur: 0.0, color: Color::BLACK, darkness: Some(0.25) };
         let source = Rect::new(10.0, 10.0, 30.0, 30.0);
-        r.draw_shadow_filter(&mut ctx, &frame, &fx, source, &mut |_, c, f| {
+        r.draw_shadow_filter(&mut ctx, &frame, &fx, source, true, &mut |_, c, f| {
             c.set_transform(f.view);
             c.set_paint(f.ink.color(&Color::rgb(0.8, 0.4, 0.2), 1.0));
             c.fill_rect(&source);
