@@ -114,14 +114,7 @@ fn overlay(inner: &mut Inner) -> Value {
             O::Highlight { quad, color } => json!({"kind": "highlight", "quad": quad.iter().map(|q| pt(*q)).collect::<Vec<_>>(), "color": format!("#{:02x}{:02x}{:02x}{:02x}", color[0], color[1], color[2], color[3])}),
             O::Swatch { p, color, selected } => json!({"kind": "swatch", "p": pt(p), "color": format!("#{:02x}{:02x}{:02x}{:02x}", color[0], color[1], color[2], color[3]), "selected": selected}),
             O::GridLine { a, b, color } => json!({"kind": "gridLine", "a": pt(a), "b": pt(b), "color": format!("#{:02x}{:02x}{:02x}{:02x}", color[0], color[1], color[2], color[3])}),
-            // The shared and many-object outlines reach the front end as the plain paths it draws.
-            O::SharedPath { path, color, width, dash } => json!({"kind": "path", "d": path.to_svg(), "color": rgb(color), "width": width, "dashed": dash.is_some()}),
-            O::Outlines { paths, color, .. } => {
-                let d = paths.iter().map(|p| p.to_svg()).collect::<Vec<_>>().join(" ");
-                json!({"kind": "path", "d": d, "color": rgb(color), "width": 1.0, "dashed": false})
-            }
             O::GridSnapGuide { a, b, color } => json!({"kind": "line", "a": pt(a), "b": pt(b), "color": rgb(color), "dashed": true}),
-            O::HoverText { .. } => Value::Null,
         })
         .collect();
     let mut selection = Vec::new();
