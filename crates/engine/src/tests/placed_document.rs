@@ -3,12 +3,12 @@
 //! relinked when the file changes, and turned into an editable copy (Break Link, Expand). A PDF
 //! or `.ai` page places the same way.
 
+use craft_geom::{Rect, shapes};
 use serde_json::{Value, json};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{Appearance, Document, Node, NodeKind, PlacedDocument};
-use vectorcraft_geom::{Rect, shapes};
 
-use crate::tests_links::{BLUE, Folder, RED, centre_colour, near, open, save, session, write};
+use crate::tests_links::{BLUE, Folder, RED, centre_colour, near, open, save, session, settle, write};
 use crate::*;
 
 /// A VectorCraft document at `path`: one `w`×`h` artboard filled with `rgb` (and `extra` more
@@ -34,7 +34,7 @@ fn star_source(path: &str, title: &str) {
     let art = Node::path(vectorcraft_doc::NodeId(900), shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 50.0)), look(BLUE));
     d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Star".into(), art: std::sync::Arc::new(art) });
     let id = d.alloc_id();
-    d.insert(Some(layer), 0, Node::new(id, NodeKind::SymbolInstance { symbol: "Star".into(), xf: vectorcraft_geom::Affine::IDENTITY })).unwrap();
+    d.insert(Some(layer), 0, Node::new(id, NodeKind::SymbolInstance { symbol: "Star".into(), xf: craft_geom::Affine::IDENTITY })).unwrap();
     write(path, &vectorcraft_format::save_file(&d));
 }
 
@@ -272,6 +272,7 @@ fn ai_export_preserves_placed_links_while_drawing_full_art_or_previews() {
         let dir = Folder::new(&format!("placed-ai-editable-{missing}"));
         let src = dir.file("logo.vectorcraft");
         star_source(&src, &format!("placed-ai-editable-{missing}"));
+        settle(&src);
         let mut s = session();
         let id = place(&mut s, &src);
         let parent = dir.file("parent.vectorcraft");
@@ -573,6 +574,74 @@ fn relink_points_a_placed_document_at_another_file() {
     assert!(near(centre_colour(&s.doc().unwrap().doc), BLUE));
 }
 
+/// The linear part of `xf` (its scale, turn and skew).
+fn linear(xf: craft_geom::Affine) -> [f64; 4] {
+    let [a, b, c, d, ..] = xf.as_coeffs();
+    [a, b, c, d]
+}
+
+fn same_linear(a: [f64; 4], b: [f64; 4]) -> bool {
+    a.iter().zip(b).all(|(x, y)| (x - y).abs() < 1e-6)
+}
+
+fn same_point(a: craft_geom::Point, b: craft_geom::Point) -> bool {
+    (a - b).hypot() < 1e-6
+}
+
+/// Replace swaps a placed document that was scaled out of proportion and turned for each kind of
+/// art (a raster image, another placed page, vector art): the new art takes the old box's center,
+/// scale and turn relative to its 100% size, the stacking place, and one Undo brings the old
+/// object back (#11329).
+#[test]
+fn replace_keeps_a_placed_documents_scale_and_turn() {
+    let dir = Folder::new("placed-replace");
+    let (page, other) = (dir.file("page.vectorcraft"), dir.file("other.vectorcraft"));
+    source(&page, 200.0, 100.0, RED, 0);
+    source(&other, 60.0, 40.0, BLUE, 0);
+    let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="40" height="20" viewBox="0 0 40 20"><path d="M0 0 L40 0 L40 20 L0 20 Z" fill="#00f"/></svg>"##;
+    let data = |name: &str, bytes: &[u8]| json!({"name": name, "dataBase64": vectorcraft_format::base64_encode(bytes)});
+    let replacements = [data("dot.png", &crate::tests_links::png(20, 10, BLUE)), json!({"path": other}), data("art.svg", svg)];
+    for with in replacements {
+        let mut s = session();
+        let old = place(&mut s, &page);
+        s.execute("object.scale", &json!({"sx": 50, "sy": 150})).unwrap();
+        s.execute("object.rotate", &json!({"angle": 30})).unwrap();
+        let before = placed(&s, old);
+        let (turn, centre) = (linear(before.xf), before.xf * before.natural().center());
+        assert!(turn[1].abs() > 0.1 && (turn[0].hypot(turn[1]) - turn[2].hypot(turn[3])).abs() > 0.1, "turned and out of proportion: {turn:?}");
+        s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap();
+        s.execute("select.set", &json!({"ids": [old.0]})).unwrap();
+        let mut params = with.clone();
+        params["replace"] = json!(true);
+        let r = s.execute("file.place", &params).unwrap();
+        let id = NodeId(r["ids"][0].as_u64().unwrap());
+        let doc = &s.doc().unwrap().doc;
+        let top = doc.layers[0].children().unwrap();
+        assert_eq!((top.len(), top[0].id), (2, id), "{with}: same place in the stacking order");
+        let n = doc.node(id).unwrap();
+        match &n.kind {
+            NodeKind::Image(im) => {
+                assert!(same_linear(linear(im.xf), turn), "{with}: {:?} vs {turn:?}", im.xf);
+                assert!(same_point(im.xf * craft_geom::Point::new(10.0, 5.0), centre), "{with}");
+            }
+            NodeKind::PlacedDocument(p) => {
+                assert!(same_linear(linear(p.xf), turn), "{with}: {:?} vs {turn:?}", p.xf);
+                assert!(same_point(p.xf * p.natural().center(), centre), "{with}");
+            }
+            _ => {
+                // The 40×20 square under the same scale and turn.
+                let want =
+                    craft_geom::Affine::new([turn[0], turn[1], turn[2], turn[3], 0.0, 0.0]).transform_rect_bbox(Rect::new(0.0, 0.0, 40.0, 20.0));
+                let got = n.geometric_bounds().unwrap();
+                assert!(same_point(got.center(), centre), "{with}: {got:?}");
+                assert!((got.width() - want.width()).abs() < 1e-6 && (got.height() - want.height()).abs() < 1e-6, "{with}: {got:?} vs {want:?}");
+            }
+        }
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(placed(&s, old), before, "{with}: one Undo brings the placed document back");
+    }
+}
+
 /// Missing Links from This Folder finds a missing placed document by name, except with copy, which
 /// takes images only: the placed document then stays as it is.
 #[test]
@@ -606,6 +675,12 @@ fn relink_missing_in_folder_finds_placed_documents_except_with_copy() {
 /// 100×50 page per color of `pages`, filled with it (`extra` more rectangles on each change the
 /// file's size).
 fn pdf_source(path: &str, format: &str, pages: &[[u8; 3]], extra: usize) {
+    let d = pdf_artwork(pages, extra);
+    let p = if format == "ai" { json!({"pdfCompatible": true}) } else { json!({"range": "all", "preserveEditing": false}) };
+    write(path, &cmd::fileio::encode_all(&d, format, &p).unwrap().files[0].1);
+}
+
+fn pdf_artwork(pages: &[[u8; 3]], extra: usize) -> Document {
     let mut d = Document::new(100.0, 50.0);
     let layer = d.layers[0].id;
     for (i, rgb) in pages.iter().enumerate() {
@@ -621,8 +696,7 @@ fn pdf_source(path: &str, format: &str, pages: &[[u8; 3]], extra: usize) {
             d.insert(Some(layer), usize::MAX, Node::path(id, shapes::rectangle(page), look(*rgb))).unwrap();
         }
     }
-    let p = if format == "ai" { json!({"pdfCompatible": true}) } else { json!({"range": "all", "preserveEditing": false}) };
-    write(path, &cmd::fileio::encode_all(&d, format, &p).unwrap().files[0].1);
+    d
 }
 
 #[test]
@@ -900,12 +974,14 @@ fn saving_and_reopening_keeps_a_linked_pdf_pages_number_and_box() {
     let dir = Folder::new("placed-pdf-reopen");
     let src = dir.file("flyer.pdf");
     pdf_source(&src, "pdf", &[RED, BLUE], 4);
+    settle(&src);
     let mut s = session();
     let r = s.execute("file.place", &json!({"path": src, "page": 2, "crop": "media", "at": [200, 150]})).unwrap();
     assert_eq!(r["linked"], true, "{r}");
     let id = NodeId(r["ids"][0].as_u64().unwrap());
     let before = placed(&s, id);
     assert_eq!((before.link.page, before.page_box), (Some(2), vectorcraft_doc::PageBox::Media), "{before:?}");
+    assert!(before.link.modified.is_some(), "{before:?}");
     assert!(near(centre_colour(&s.doc().unwrap().doc), BLUE), "page 2");
     let doc_path = dir.file("poster.vectorcraft");
     save(&mut s, &doc_path);
@@ -1136,6 +1212,156 @@ fn a_pdf_compatible_ai_file_places_linked_like_a_pdf() {
     assert!(near(centre_colour(&s.doc().unwrap().doc), BLUE));
     let (images, _) = pdf_contents(&decode(&s.execute("document.serialize", &json!({"format": "pdf"})).unwrap()));
     assert_eq!(images, 0);
+}
+
+#[test]
+fn an_ai_saved_without_pdf_compatibility_places_the_requested_artboard() {
+    let dir = Folder::new("placed-ai-editing-only");
+    let path = dir.file("badge.ai");
+    let mut d = pdf_artwork(&[RED, BLUE], 0);
+    // Even a PDF envelope that paints a background lacks the actual artwork.
+    d.artboards[1].color = Some(Color::rgb8(255, 255, 255));
+    write(&path, &cmd::fileio::encode_all(&d, "ai", &json!({"pdfCompatible": false})).unwrap().files[0].1);
+    for link in [false, true] {
+        let mut s = session();
+        let r = s.execute("file.place", &json!({"path": path, "link": link, "page": 2, "at": [200, 150]})).unwrap();
+        assert_eq!(r["linked"], link, "{r}");
+        assert!(near(centre_colour(&s.doc().unwrap().doc), BLUE), "place must show the second artboard with link={link}");
+        if link {
+            let id = NodeId(r["ids"][0].as_u64().unwrap());
+            assert_eq!(placed(&s, id).link.page, Some(2));
+            s.execute("links.embed", &json!({"ids": [id.0]})).unwrap();
+            assert!(!s.doc().unwrap().doc.has_placed());
+            assert!(near(centre_colour(&s.doc().unwrap().doc), BLUE), "embedding keeps the artboard's appearance");
+        }
+    }
+}
+
+#[test]
+fn placed_editing_art_keeps_only_the_selected_artboards_fill() {
+    let dir = Folder::new("placed-editing-artboard-fill");
+    for format in ["ai", "vectorcraft", "eps"] {
+        for filled in [true, false] {
+            let mut d = Document::new(100.0, 50.0);
+            d.artboards[0].color = Some(Color::rgb8(255, 0, 0));
+            // Overlapping boards expose a fill accidentally taken from an unselected board.
+            let mut second = d.artboards[0].clone();
+            second.id = 2;
+            second.color = filled.then(|| Color::rgb8(BLUE[0], BLUE[1], BLUE[2]));
+            d.artboards.push(second);
+            let layer = d.layers[0].id;
+            let id = d.alloc_id();
+            d.insert(Some(layer), 0, Node::path(id, shapes::rectangle(Rect::new(40.0, 15.0, 60.0, 35.0)), look(RED))).unwrap();
+            let path = dir.file(&format!("fill-{filled}.{format}"));
+            let options = if format == "ai" { json!({"pdfCompatible": false}) } else { json!({}) };
+            write(&path, &cmd::fileio::encode_all(&d, format, &options).unwrap().files[0].1);
+            for link in [false, true] {
+                for crop in ["crop", "bounding"] {
+                    let mut s = session();
+                    let params = json!({"path": path, "link": link, "page": 2, "crop": crop, "at": [200, 150]});
+                    let r = s.execute("file.place", &params).unwrap();
+                    let id = NodeId(r["ids"][0].as_u64().unwrap());
+                    let check = |s: &Session| {
+                        let image = vectorcraft_render::Renderer::new().render_region(
+                            &s.doc().unwrap().doc,
+                            Rect::new(150.0, 125.0, 250.0, 175.0),
+                            1.0,
+                            false,
+                        );
+                        let pixel = image.pixel(5, 5);
+                        if filled {
+                            assert!(near([pixel[0], pixel[1], pixel[2]], BLUE) && pixel[3] == 255, "{params}: {pixel:?}");
+                        } else {
+                            assert_eq!(pixel[3], 0, "{params}: no fill stays transparent");
+                        }
+                        let pixel = image.pixel(50, 25);
+                        assert!(near([pixel[0], pixel[1], pixel[2]], RED), "{params}: artwork stays above the fill");
+                    };
+                    check(&s);
+                    if link {
+                        s.execute("links.embed", &json!({"ids": [id.0]})).unwrap();
+                        check(&s);
+                    }
+                    let before = s.doc().unwrap().doc.layers.clone();
+                    let error = s.execute("file.place", &json!({"path": path, "link": link, "page": 3})).unwrap_err();
+                    assert!(error.to_string().contains("page 3"), "{error}");
+                    assert_eq!(s.doc().unwrap().doc.layers, before, "a missing page leaves the document unchanged");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn an_ai_saved_without_pdf_compatibility_cannot_open_as_linked_pdf_pages() {
+    let dir = Folder::new("open-ai-editing-only-as-pdf-pages");
+    let path = dir.file("badge.ai");
+    let d = pdf_artwork(&[RED], 0);
+    write(&path, &cmd::fileio::encode_all(&d, "ai", &json!({"pdfCompatible": false})).unwrap().files[0].1);
+    let mut s = Session::new();
+    let error = s.execute("document.open", &json!({"path": path, "linkPages": true})).unwrap_err();
+    assert!(error.to_string().contains("isn't a PDF or a PDF-compatible .ai file"), "{error}");
+    assert!(s.documents().is_empty());
+}
+
+#[test]
+fn an_editing_only_ai_places_continued_paragraphs_where_the_source_draws_them() {
+    let dir = Folder::new("placed-ai-threaded-type");
+    let path = dir.file("threaded.ai");
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 600, "height": 300})).unwrap();
+    let story = "The quick brown fox jumps over the lazy dog and keeps running far beyond the first frame of this story. ".repeat(4);
+    let a =
+        s.execute("text.create", &json!({"x": 10, "y": 10, "text": story, "area": {"width": 150, "height": 60}})).unwrap()["id"].as_u64().unwrap();
+    let b = s.execute("shape.rectangle", &json!({"x": 200, "y": 10, "width": 150, "height": 200})).unwrap()["id"].as_u64().unwrap();
+    s.execute("select.set", &json!({"ids": [a, b]})).unwrap();
+    s.execute("text.thread.create", &json!({})).unwrap();
+    s.execute("text.setFormat", &json!({"ids": [a, b], "leftIndent": 0, "firstLineIndent": 24})).unwrap();
+    let source = &s.doc().unwrap().doc;
+    let frame = Rect::new(190.0, 0.0, 360.0, 90.0);
+    let expected = vectorcraft_render::Renderer::new().render_region(source, frame, 1.0, false);
+    assert!(expected.pixels.as_chunks::<4>().0.iter().any(|pixel| pixel[3] > 0), "the reference frame draws text");
+    write(&path, &cmd::fileio::encode_all(source, "ai", &json!({"pdfCompatible": false})).unwrap().files[0].1);
+
+    s.execute("file.new", &json!({"width": 600, "height": 300})).unwrap();
+    s.execute("file.place", &json!({"path": path, "link": true, "at": [300, 150]})).unwrap();
+    let placed = vectorcraft_render::Renderer::new().render_region(&s.doc().unwrap().doc, frame, 1.0, false);
+    assert!(placed.pixels == expected.pixels, "the placed view preserves the continuation frame's rendering");
+}
+
+#[test]
+fn a_blank_pdf_compatible_ai_page_stays_blank_and_keeps_its_frame() {
+    let dir = Folder::new("placed-ai-blank-page");
+    let path = dir.file("blank.ai");
+    let mut d = pdf_artwork(&[RED, BLUE], 0);
+    let old = d.layers[0].children().unwrap()[1].id;
+    d.remove(old).unwrap();
+    write(&path, &cmd::fileio::encode_all(&d, "ai", &json!({"pdfCompatible": true})).unwrap().files[0].1);
+    let mut s = session();
+    let r = s.execute("file.place", &json!({"path": path, "link": true, "page": 2, "at": [200, 150]})).unwrap();
+    let id = NodeId(r["ids"][0].as_u64().unwrap());
+    assert_eq!(bounds(&s, id), Rect::new(150.0, 125.0, 250.0, 175.0));
+    let region = Rect::new(199.0, 149.0, 201.0, 151.0);
+    let image = vectorcraft_render::Renderer::new().render_region(&s.doc().unwrap().doc, region, 1.0, false);
+    assert_eq!(image.pixel(1, 1)[3], 0);
+}
+
+#[test]
+fn an_ai_with_a_stale_editing_copy_places_its_pdf_page() {
+    let dir = Folder::new("placed-ai-stale-editing-data");
+    let path = dir.file("stale.ai");
+    let d = pdf_artwork(&[RED], 0);
+    let mut bytes = cmd::fileio::encode_all(&d, "ai", &json!({"pdfCompatible": false})).unwrap().files.remove(0).1;
+    // Invalidate the seal without moving the PDF objects or changing any of the page bytes.
+    let seal = b"(VectorCraft editing data; page hash ";
+    let index = bytes.windows(seal.len()).position(|w| w == seal).unwrap() + seal.len();
+    bytes[index] = if bytes[index] == b'f' { b'0' } else { b'f' };
+    write(&path, &bytes);
+    let mut s = session();
+    place(&mut s, &path);
+    let region = Rect::new(199.0, 149.0, 201.0, 151.0);
+    let image = vectorcraft_render::Renderer::new().render_region(&s.doc().unwrap().doc, region, 1.0, false);
+    assert_eq!(image.pixel(1, 1)[3], 0, "a changed seal cannot restore the old artwork");
 }
 
 /// An EPS file written by hand at `path`: a 100×50 bounding box holding a 40×20 rectangle of `rgb`
@@ -1417,8 +1643,8 @@ fn saved_for_older_apps_with_a_precision_the_placed_art_is_rounded_too() {
     let mut d = Document::new(100.0, 100.0);
     let layer = d.layers[0].id;
     let id = d.alloc_id();
-    let points = [(3.4876474632797176, 1.0), (90.0, 2.123456789), (40.0, 80.0)].map(|(x, y)| vectorcraft_geom::Point::new(x, y));
-    let path = vectorcraft_geom::PathData::single(vectorcraft_geom::path::SubPath::polyline(&points, true));
+    let points = [(3.4876474632797176, 1.0), (90.0, 2.123456789), (40.0, 80.0)].map(|(x, y)| craft_geom::Point::new(x, y));
+    let path = craft_geom::PathData::single(craft_geom::path::SubPath::polyline(&points, true));
     d.insert(Some(layer), 0, Node::path(id, path, look(BLUE))).unwrap();
     write(&src, &vectorcraft_format::save_file(&d));
     let mut s = session();
@@ -1471,9 +1697,9 @@ fn saved_for_older_apps_placed_documents_in_brush_art_become_their_art() {
     let star = Node::path(vectorcraft_doc::NodeId(900), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), look(BLUE));
     d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Star".into(), art: std::sync::Arc::new(star) });
     let id = d.alloc_id();
-    d.insert(Some(layer), 0, Node::new(id, NodeKind::SymbolInstance { symbol: "Star".into(), xf: vectorcraft_geom::Affine::IDENTITY })).unwrap();
-    let points = [(3.4876474632797176, 10.5), (96.5, 2.4876), (40.4876, 97.5)].map(|(x, y)| vectorcraft_geom::Point::new(x, y));
-    let path = vectorcraft_geom::PathData::single(vectorcraft_geom::path::SubPath::polyline(&points, true));
+    d.insert(Some(layer), 0, Node::new(id, NodeKind::SymbolInstance { symbol: "Star".into(), xf: craft_geom::Affine::IDENTITY })).unwrap();
+    let points = [(3.4876474632797176, 10.5), (96.5, 2.4876), (40.4876, 97.5)].map(|(x, y)| craft_geom::Point::new(x, y));
+    let path = craft_geom::PathData::single(craft_geom::path::SubPath::polyline(&points, true));
     let id = d.alloc_id();
     d.insert(Some(layer), 1, Node::path(id, path, look(RED))).unwrap();
     write(&src, &vectorcraft_format::save_file(&d));
@@ -1905,6 +2131,7 @@ fn pdf_editing_keeps_placed_links_separate_from_drawn_previews() {
         let dir = Folder::new(&format!("pdf-editable-links-{missing}"));
         let src = dir.file("logo.vectorcraft");
         star_source(&src, &format!("pdf-editable-links-{missing}"));
+        settle(&src);
         let mut s = session();
         parent_star(&mut s);
         let id = place(&mut s, &src);
@@ -1970,6 +2197,7 @@ fn eps_editing_keeps_placed_links_and_requested_source_bytes() {
         let dir = Folder::new(&format!("eps-editable-links-{missing}"));
         let src = dir.file("logo.vectorcraft");
         star_source(&src, &format!("eps-editable-links-{missing}"));
+        settle(&src);
         let source_bytes = std::fs::read(&src).unwrap();
         let mut s = session();
         parent_star(&mut s);
@@ -2048,6 +2276,7 @@ fn svg_editing_keeps_placed_links_separate_from_drawn_previews() {
         let dir = Folder::new(&format!("svg-editable-links-{missing}"));
         let src = dir.file("logo.vectorcraft");
         star_source(&src, &format!("svg-editable-links-{missing}"));
+        settle(&src);
         let mut s = session();
         parent_star(&mut s);
         let id = place(&mut s, &src);

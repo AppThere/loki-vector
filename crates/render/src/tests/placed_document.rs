@@ -1,9 +1,9 @@
 //! Placed documents on screen: drawn from bitmaps made in the background (a placeholder until
 //! then), the same as drawn exactly; exports draw them exactly at once.
 
+use craft_geom::shapes;
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{Appearance, ImageBlob, LinkInfo, Node, NodeId, NodeKind, PlacedDocument};
-use vectorcraft_geom::shapes;
 
 use crate::*;
 
@@ -19,19 +19,41 @@ use crate::*;
 /// `extrude-low` or `extrude-high` gives the blue a rendered Extrude at that quality, and one whose
 /// bytes start with
 /// `bad` can't be read.
+/// A file starting with `cmyk-gray` reads as CMYK Gray art, translucent with `-half`;
+/// `cmyk-inks` reads as a CMYK fill whose display conversion depends on the working space.
+/// A file starting with `torn` reads as a 400×300 page with a Torn Edges rectangle.
 fn blue_page(p: &PlacedDocument, bytes: &[u8]) -> Option<(Document, Node, Rect)> {
     if bytes.starts_with(b"bad") {
         return None;
     }
+    if bytes.starts_with(b"torn") {
+        let d = Document::new(400.0, 300.0);
+        let appearance = Appearance::basic(Paint::solid(Color::rgb(0.9, 0.4, 0.1)), Paint::None, 0.0);
+        let mut art = Node::path(NodeId(1), shapes::rectangle(Rect::new(100.0, 100.0, 300.0, 250.0)), appearance);
+        art.appearance.effects.push(vectorcraft_doc::Effect { id: "sketch.tornEdges".into(), params: serde_json::json!({}), visible: true });
+        return Some((d, art, Rect::new(0.0, 0.0, 400.0, 300.0)));
+    }
     let mut d = Document::new(40.0, 20.0);
     d.layers.clear();
-    let blue = Appearance::basic(Paint::solid(Color::rgb(0.0, 0.0, 1.0)), Paint::None, 0.0);
+    let ink = if bytes.starts_with(b"black-plate") { Color::cmyk(0.0, 0.0, 0.0, 1.0) } else { Color::rgb(0.0, 0.0, 1.0) };
+    let blue = Appearance::basic(Paint::solid(ink), Paint::None, 0.0);
     let mut page = Node::path(NodeId(1), shapes::rectangle(Rect::new(0.0, 0.0, 40.0, 20.0)), blue);
     for quality in ["low", "high"] {
         if bytes.starts_with(format!("extrude-{quality}").as_bytes()) {
             let params = serde_json::json!({"render": {"mode": "rendered", "quality": quality}});
             page.appearance.effects.push(vectorcraft_doc::Effect { id: vectorcraft_effects::EXTRUDE.into(), params, visible: true });
         }
+    }
+    if bytes.starts_with(b"cmyk-gray") {
+        d.color_mode = vectorcraft_doc::ColorMode::Cmyk;
+        page.appearance = Appearance::basic(Paint::solid(Color::gray(0.9)), Paint::None, 0.0).into();
+        if bytes.starts_with(b"cmyk-gray-half") {
+            page.opacity = 0.5;
+        }
+    }
+    if bytes.starts_with(b"cmyk-inks") {
+        d.color_mode = vectorcraft_doc::ColorMode::Cmyk;
+        page.appearance = Appearance::basic(Paint::solid(Color::cmyk(0.2, 0.7, 0.1, 0.1)), Paint::None, 0.0).into();
     }
     let mut children = vec![Arc::new(page)];
     if bytes.starts_with(b"cut") {
@@ -83,7 +105,7 @@ fn blue_page(p: &PlacedDocument, bytes: &[u8]) -> Option<(Document, Node, Rect)>
     if bytes.starts_with(b"missing-type") {
         use vectorcraft_doc::text::{CharStyle, TextObject};
         let style = CharStyle { size: 12.0, font_family: "No Such Family".into(), ..Default::default() };
-        let t = TextObject::point(vectorcraft_geom::Point::new(2.0, 14.0), "Hamburg", style);
+        let t = TextObject::point(craft_geom::Point::new(2.0, 14.0), "Hamburg", style);
         children.push(Arc::new(Node::new(NodeId(6), NodeKind::Text(Box::new(t)))));
     }
     if bytes.starts_with(b"plugin") {
@@ -100,7 +122,7 @@ fn blue_page(p: &PlacedDocument, bytes: &[u8]) -> Option<(Document, Node, Rect)>
         use vectorcraft_doc::text::{CharStyle, TextObject};
         let family = String::from_utf8_lossy(family.split(|&b| b == b'\n').next().unwrap_or_default()).into_owned();
         let style = CharStyle { size: 16.0, font_family: family, ..Default::default() };
-        let t = TextObject::point(vectorcraft_geom::Point::new(2.0, 16.0), "Hamburg", style);
+        let t = TextObject::point(craft_geom::Point::new(2.0, 16.0), "Hamburg", style);
         children.push(Arc::new(Node::new(NodeId(8), NodeKind::Text(Box::new(t)))));
     }
     if bytes.starts_with(b"loop") {
@@ -115,7 +137,7 @@ fn blue_page(p: &PlacedDocument, bytes: &[u8]) -> Option<(Document, Node, Rect)>
 const PLACED_PLUGIN: &str = "test.render.placed-art";
 
 /// A 100×100 document showing one placed file (`bytes` under `key`) in the box (10, 10)–(90, 50).
-fn doc_with(key: &str, bytes: &[u8]) -> Document {
+pub(crate) fn doc_with(key: &str, bytes: &[u8]) -> Document {
     vectorcraft_doc::placed_document::set_loader(gated_blue_page);
     let mut d = Document::new(100.0, 100.0);
     d.images.insert(key.into(), ImageBlob::new("application/json", bytes.to_vec()));
@@ -183,8 +205,9 @@ fn shut_gate() -> Gate {
 
 /// Held by the tests that draw placed documents from bitmaps, which share the bitmaps, their
 /// generation and the jobs being made: one test's bitmaps don't push out another's, and
-/// [`settle`] waits for its own.
-fn serial() -> std::sync::MutexGuard<'static, ()> {
+/// [`settle`] waits for its own. Registry-mutating tests hold it too, so a profile reload cannot
+/// invalidate a bitmap between the frames that check its reuse.
+pub(super) fn serial() -> std::sync::MutexGuard<'static, ()> {
     static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
     SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
@@ -314,6 +337,49 @@ fn a_placed_document_draws_exactly_with_its_own_art() {
     let r = render(&d, false);
     assert_eq!(&r.pixel(50, 30)[..3], &[0, 0, 255], "blue inside the box");
     assert_eq!(&r.pixel(95, 95)[..3], &[255, 255, 255], "nothing outside");
+}
+
+#[test]
+fn separations_preview_uses_the_placed_documents_separated_art() {
+    let d = doc_with("separations-black-plate", b"black-plate");
+    let mut renderer = Renderer::new();
+    let cyan = proof::ProofSetup { separations: Some(vec!["Cyan".into()]), ..Default::default() };
+    let mut opts = RenderOptions { background: Some([255; 4]), proof: Some(cyan), color_single_plate: true, ..Default::default() };
+    assert_eq!(renderer.render(&d, 100, 100, Affine::IDENTITY, &opts).pixel(50, 30), [255; 4]);
+    opts.proof.as_mut().unwrap().separations = Some(vec!["Black".into()]);
+    let [r, g, b, _] = renderer.render(&d, 100, 100, Affine::IDENTITY, &opts).pixel(50, 30);
+    assert!(r < 100 && g < 100 && b < 100, "the art marks the Black plate: {r}, {g}, {b}");
+}
+
+/// Two vector placements of one document filter its effect at their own device pixel phases.
+#[test]
+fn placed_vector_art_filters_kept_rasters_at_each_placements_pixel_phase() {
+    let _serial = serial();
+    vectorcraft_doc::placed_document::set_loader(gated_blue_page);
+    let key = "torn-vector-placements";
+    let mut d = Document::new(400.0, 300.0);
+    d.images.insert(key.into(), ImageBlob::new("application/json", b"torn vector placements".to_vec()));
+    let layer = d.layers[0].id;
+    d.insert(Some(layer), 0, placed_node(50, key, 400.0, 300.0, Affine::IDENTITY)).unwrap();
+    let opts = RenderOptions { background: Some([255, 255, 255, 255]), image_mips: true, progressive_placed: false, ..Default::default() };
+    let view = Affine::translate((640.0, 400.0)) * Affine::scale(64.0) * Affine::translate((-295.0, -175.0));
+    let mut r = Renderer::new();
+    let first = r.render(&d, 1280, 800, view, &opts);
+    assert!(first.pixels.as_chunks::<4>().0.iter().any(|pixel| *pixel != first.pixel(0, 0)), "the view shows the torn edge");
+    assert_eq!(r.pixel_fx.len(), 1);
+    let image = r.pixel_fx.values().next().unwrap().image.clone();
+    assert!(
+        image.width() > 1280 && image.height() > 800 && f64::from(image.width()) < 200.0 * 64.0,
+        "the placed object keeps a lower-resolution whole-object raster"
+    );
+    let shifted = Affine::translate((0.5 / 64.0, 0.0));
+    d.insert(Some(layer), 1, placed_node(51, key, 400.0, 300.0, shifted)).unwrap();
+    let pixels = r.render(&d, 1280, 800, view, &opts).pixels;
+    assert!(
+        !r.pixel_fx.values().any(|e| Arc::ptr_eq(&image, &e.image)),
+        "the second placement filters at its own phase instead of resampling the first placement's raster"
+    );
+    assert!(pixels == Renderer::new().render(&d, 1280, 800, view, &opts).pixels, "the placements match a fresh renderer");
 }
 
 #[test]
@@ -926,7 +992,7 @@ fn installing_a_plugin_used_in_a_placed_document_in_pattern_art_filters_its_rast
 /// with the same renderer. Checks that the plug-in changes the pixels and that the renderer draws
 /// what a new renderer draws.
 fn installing_the_placed_plugin_filters_again(d: &Document, what: &str) {
-    use vectorcraft_geom::{PathData, Point, SubPath};
+    use craft_geom::{PathData, Point, SubPath};
     use vectorcraft_plugins::wat as tpl;
 
     let opts = RenderOptions { background: Some([255, 255, 255, 255]), progressive_placed: false, ..Default::default() };
@@ -1030,7 +1096,7 @@ fn a_duplicate_bitmap_request_with_unchanged_inputs_makes_it_once() {
 /// being pending, queues no new job, and keeps the art drawn with the current plug-in.
 #[test]
 fn a_bitmap_out_of_date_when_made_and_asked_for_meanwhile_is_made_again() {
-    use vectorcraft_geom::{PathData, Point, SubPath};
+    use craft_geom::{PathData, Point, SubPath};
     use vectorcraft_plugins::wat as tpl;
 
     let _serial = serial();
@@ -1218,7 +1284,7 @@ fn a_bitmap_smooths_its_images_when_the_frame_does() {
 /// the file's black square, leaving its lower right corner to the blue page.
 #[test]
 fn a_placed_bitmap_is_made_again_when_a_plugin_its_file_uses_is_installed_or_removed() {
-    use vectorcraft_geom::{PathData, Point, SubPath};
+    use craft_geom::{PathData, Point, SubPath};
     use vectorcraft_plugins::wat as tpl;
 
     let _serial = serial();
@@ -1477,7 +1543,7 @@ fn a_ready_bitmap_draws_again_where_its_file_shows() {
     let only_a = files(&["area-a"]);
     let Changed::Area(a) = placed_area(&d, &only_a) else { panic!("an area") };
     for (x, y) in [(6.0, 6.0), (24.0, 14.0), (31.0, 41.0), (53.0, 53.0), (6.0, 81.0), (24.0, 89.0)] {
-        assert!(a.contains(vectorcraft_geom::Point::new(x, y)), "({x}, {y}) in {a:?}");
+        assert!(a.contains(craft_geom::Point::new(x, y)), "({x}, {y}) in {a:?}");
     }
     assert!(a.x1 < 75.0, "not B: {a:?}");
     // Drawn again only there, it is what the whole frame drawn again shows.
@@ -1575,4 +1641,108 @@ fn a_document_that_places_itself_draws_a_few_levels_deep_then_stops() {
     render(&d, true);
     settle();
     assert_eq!(&render(&d, true).pixel(50, 30)[..3], &[0, 0, 255]);
+}
+
+/// Readable CMYK placements match exact colors; unreadable display placements keep their placeholder.
+#[test]
+fn cmyk_placements_match_exact_output_when_the_file_is_readable() {
+    let _serial = serial();
+    for (suffix, bytes) in [("opaque", b"cmyk-gray".as_slice()), ("half", b"cmyk-gray-half".as_slice()), ("missing", b"bad".as_slice())] {
+        for mode in [vectorcraft_doc::ColorMode::Rgb, vectorcraft_doc::ColorMode::Cmyk] {
+            let key = format!("cmyk-placement-{suffix}-{mode:?}");
+            let mut d = doc_with(&key, bytes);
+            d.color_mode = mode;
+            let exact = render(&d, false);
+            render(&d, true);
+            settle();
+            let cached = render(&d, true);
+            if suffix == "missing" && mode == vectorcraft_doc::ColorMode::Rgb {
+                assert!(cached.pixel(50, 30)[0] < exact.pixel(50, 30)[0], "an unreadable display placement keeps its placeholder");
+            } else {
+                assert_eq!(cached.pixel(50, 30), exact.pixel(50, 30), "{suffix}, {mode:?}: cached and exact art agree");
+            }
+            assert_eq!(cached.pixel(95, 95), exact.pixel(95, 95), "the empty margin stays clear");
+            assert_eq!(render(&d, true).pixels, cached.pixels, "warm placements keep their appearance");
+        }
+    }
+}
+
+/// Placed bitmaps retain the requested color context and use distinct pictures for different settings.
+#[test]
+fn placed_bitmaps_keep_requested_color_settings() {
+    use vectorcraft_color::cms::{Cms, ColorSettings, DEVICE_CMYK, with_active};
+    let _serial = serial();
+    let key = "placed-color-context";
+    let d = doc_with(key, b"cmyk-inks");
+    let device = Arc::new(Cms::new(&ColorSettings { cmyk: DEVICE_CMYK.into(), ..Default::default() }).unwrap());
+    let normal = Arc::new(Cms::default());
+    let exact_device = with_active(device.clone(), || render(&d, false));
+    with_active(device.clone(), || render(&d, true));
+    settle();
+    let shown_device = with_active(device.clone(), || render(&d, true));
+    assert_eq!(shown_device.pixel(50, 30), exact_device.pixel(50, 30), "a background job uses the requesting frame's settings");
+    let warm = placed_document::scheduled(key);
+    with_active(device, || render(&d, true));
+    assert_eq!(placed_document::scheduled(key), warm, "idle frames reuse the bitmap");
+    let exact_normal = with_active(normal.clone(), || render(&d, false));
+    assert_ne!(exact_normal.pixel(50, 30), exact_device.pixel(50, 30), "the working spaces show different colors");
+    with_active(normal.clone(), || render(&d, true));
+    settle();
+    assert_eq!(with_active(normal, || render(&d, true)).pixel(50, 30), exact_normal.pixel(50, 30));
+    assert!(placed_document::scheduled(key) > warm, "different settings get a fresh bitmap");
+}
+
+/// A reload invalidates a placed bitmap without changing its settings; a failed load preserves reuse.
+#[test]
+fn placed_bitmaps_follow_profile_generation() {
+    use vectorcraft_color::cms;
+    let _serial = serial();
+    let key = "placed-profile-generation";
+    let d = doc_with(key, b"cmyk-inks");
+    let exact = render(&d, false);
+    render(&d, true);
+    settle();
+    assert_eq!(render(&d, true).pixel(50, 30), exact.pixel(50, 30), "the bitmap shows its file");
+    let warm = placed_document::scheduled(key);
+    render(&d, true);
+    assert_eq!(placed_document::scheduled(key), warm, "idle frames reuse the bitmap");
+    assert!(cms::register_icc(b"invalid profile", None).is_err());
+    render(&d, true);
+    assert_eq!(placed_document::scheduled(key), warm, "a failed load keeps the existing bitmap");
+    let bytes = cms::icc_bytes(cms::DISPLAY_P3).unwrap();
+    let profile = cms::register_icc(&bytes, Some("Placed bitmap test profile".into())).unwrap();
+    render(&d, true);
+    settle();
+    assert_eq!(render(&d, true).pixel(50, 30), exact.pixel(50, 30));
+    assert!(placed_document::scheduled(key) > warm, "a profile reload refreshes the bitmap");
+    let warm = placed_document::scheduled(key);
+    render(&d, true);
+    assert_eq!(placed_document::scheduled(key), warm, "the new generation reuses its bitmap");
+    assert!(cms::unregister_icc(&profile.name));
+}
+
+/// Display placement preserves the source mode used by pixel effects, including its fourth channel.
+#[test]
+fn placed_bitmaps_keep_the_source_effect_color_mode() {
+    use vectorcraft_doc::{ColorMode, Effect};
+    let picture = |mode, angle| {
+        let mut d = Document::new_with_mode(64.0, 64.0, mode);
+        let mut art = Node::path(
+            d.alloc_id(),
+            shapes::rectangle(Rect::new(0.0, 0.0, 64.0, 64.0)),
+            Appearance::basic(Paint::solid(Color::gray(0.5)), Paint::None, 0.0),
+        );
+        art.appearance.effects.push(Effect {
+            id: "pixelate.colorHalftone".into(),
+            params: serde_json::json!({"maxRadius": 4, "channel4": angle}),
+            visible: true,
+        });
+        placed_document::render_inside(&mut Renderer::new(), &d, &Arc::new(art), 64, 64, Affine::IDENTITY).unwrap().pixels
+    };
+    assert_ne!(picture(ColorMode::Cmyk, 45), picture(ColorMode::Cmyk, 30), "a CMYK effect keeps its fourth channel");
+    assert_eq!(picture(ColorMode::Rgb, 45), picture(ColorMode::Rgb, 30), "an RGB effect has no fourth channel");
+    let d = Document::new_with_mode(64.0, 64.0, ColorMode::Cmyk);
+    let empty = Arc::new(Node::group(NodeId(999), Vec::new()));
+    let blank = placed_document::render_inside(&mut Renderer::new(), &d, &empty, 64, 64, Affine::IDENTITY).unwrap();
+    assert_eq!(blank.pixel(32, 32), [0; 4], "missing art stays transparent in display ink");
 }
