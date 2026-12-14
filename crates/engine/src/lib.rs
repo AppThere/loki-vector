@@ -10,6 +10,11 @@
 pub mod cmd;
 pub mod concept_vector;
 pub mod file_access;
+mod font_design;
+pub mod font_export;
+mod font_formats;
+mod font_opentype;
+mod font_spacing;
 pub mod guard;
 pub mod inspect;
 pub mod journal;
@@ -25,10 +30,10 @@ pub mod units;
 
 use std::sync::Arc;
 
+use craft_geom::Affine;
 use serde_json::Value;
 use vectorcraft_color::{Color, GradientPaint, Paint};
 use vectorcraft_doc::{Document, NodeId, NodeKind, Selection};
-use vectorcraft_geom::Affine;
 use vectorcraft_tools::{PaintDefaults, Tool};
 
 pub use cmd::clipboard::{Clipboard, SourceLayer};
@@ -45,6 +50,7 @@ pub use cmd::textwrap::TEXT_WRAP_OFFSET_RANGE;
 pub use cmd::typecmd::can_create_outlines;
 pub use cmd::{CommandInfo, CommandSpec, command_specs, find_command};
 pub use cmd::{EyedropperOptions, PathfinderOptions};
+pub use craft_pathops::{SIMPLIFY_LEVEL, SMOOTH_AUTO_LEVEL, simplify_level_tolerance};
 pub use journal::Journal;
 pub use tooling::{UiRequest, ViewInfo};
 /// DWG drawings are converted in a child process: a program calls `dwg::serve_if_asked` first in
@@ -52,7 +58,6 @@ pub use tooling::{UiRequest, ViewInfo};
 pub use vectorcraft_cad::dwg;
 pub use vectorcraft_doc as doc;
 pub use vectorcraft_doc::cancel;
-pub use vectorcraft_pathops::{SIMPLIFY_LEVEL, SMOOTH_AUTO_LEVEL, simplify_level_tolerance};
 pub use vectorcraft_tools as tools;
 
 /// Coordinates beyond this (points) are rejected: ~1,400 m, far past Illustrator's large canvas.
@@ -72,6 +77,9 @@ pub struct Session {
     docs: Vec<DocState>,
     active: Option<usize>,
     pub prefs: Prefs,
+    /// The units the current workspace uses in place of Preferences ▸ Units ([`Session::unit`]);
+    /// the UI sets them when a workspace becomes current. Never saved with the preferences.
+    pub unit_overrides: units::UnitOverrides,
     /// Whether Caps Lock is on, as the desktop host reports it; never saved with the preferences.
     pub caps_lock: bool,
     pub artboard_deletion_guard: Option<ArtboardDeletionGuard>,
@@ -85,6 +93,9 @@ pub struct Session {
     pub(crate) copies: u64,
     /// [`Self::clipboard`] holds what the last Copy or Cut put there, not what an import put there.
     pub(crate) clipboard_copied: bool,
+    /// The host's system clipboard carries enhanced metafiles (Windows): Copy offers other apps an
+    /// EMF of the copied objects besides its other formats. Off by default.
+    pub clipboard_metafile: bool,
     /// Executed commands (for actions and debugging), the most recent ones kept ([`Journal`]).
     pub journal: Journal,
     /// About the most memory the undo steps of all the open documents may keep together
@@ -127,6 +138,9 @@ pub struct Session {
     /// event or drew its overlays: when they differ at the next one, the tool is told first
     /// ([`vectorcraft_tools::Tool::history_moved`]). None until the first.
     pub(crate) tool_step: Option<(u64, (u64, u64))>,
+    /// How many times Undo or Redo has stepped through a document's history, on their own or as
+    /// steps of a batch ([`Session::unrecorded_gesture`]).
+    pub(crate) history_steps: u64,
     /// The selection of the active document (its uid) as Cmd lent `tool`: what the lent tool's
     /// gesture found, so that one that leaves it as it was picks nothing.
     pub(crate) selection_at_lend: Option<(u64, vectorcraft_doc::Selection)>,
@@ -187,6 +201,9 @@ pub struct Session {
     /// shared by the Gradient tool's annotator, the Gradient and Color panels and agents: read it
     /// with [`Session::selected_stop`].
     pub(crate) gradient_stop: Option<(usize, cmd::gradient::StopOwner)>,
+    /// The Gradient panel's selected midpoint diamond (the one after that stop) and whose gradient it was selected
+    /// on: read it with [`Session::selected_gradient_midpoint`].
+    pub(crate) gradient_mid: Option<(usize, cmd::gradient::StopOwner)>,
     /// The Appearance panel's active fill/stroke row (`appearance.setActiveItem`); not saved. Read
     /// it through [`Session::appearance_item`], which drops it once the selection changes.
     pub(crate) active_appearance_item: Option<cmd::appearance::ActiveItem>,
@@ -492,7 +509,8 @@ pub struct Session {
     /// The engine saves the selection and active layer before a Type press and restores them if it drops.
     pub(crate) press_type_selection: Option<(Selection, Option<NodeId>)>,
     /// The freeform gradient point selected once the tool took the press under way, which a
-    /// dropped press selects again ([`Session::drop_tool_press`]).
+    /// dropped press selects again, with changes made by outside commands during the press
+    /// ([`Session::drop_tool_press`]).
     pub(crate) press_point: Option<Option<(usize, cmd::gradient::StopOwner)>>,
     /// A guide being dragged out of a ruler ([`Session::ruler_guide`]).
     pub(crate) ruler_guide: Option<vectorcraft_tools::rulerguide::NewGuide>,

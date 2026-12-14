@@ -135,6 +135,7 @@ impl<'a> Reader<'a> {
         if m == "BeginArtStyleList" {
             let section = self.section("EndArtStyleList")?;
             self.style_list = crate::import::ai::style::art_style_list(section);
+            self.style_list_filled = Some(section.iter().any(|b| !b.is_ascii_whitespace()));
             return Ok(());
         }
         if m == "BeginPalette" {
@@ -639,7 +640,7 @@ impl<'a> Reader<'a> {
             && (head.pattern_space || !kids.iter().any(|n| paints_pattern(n, 0)));
         if !whole {
             let boxes = self.doc.symbol_boxes();
-            let bounds = kids.iter().fold(None, |acc, n| vectorcraft_geom::union_opt(acc, n.visual_bounds_with(&boxes)));
+            let bounds = kids.iter().fold(None, |acc, n| craft_geom::union_opt(acc, n.visual_bounds_with(&boxes)));
             drop(boxes);
             if let Some(b) = bounds.filter(|b| sane(*b) && b.area() > 0.0) {
                 self.symbol_bounds.insert(name, b);
