@@ -40,11 +40,11 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import app.loki.kit.ChoiceChip
-import app.loki.kit.DockPanel
-import app.loki.kit.NumberChip
-import app.loki.kit.EngineClient
-import app.loki.kit.RailTool
+import com.appthere.loki.kit.ChoiceChip
+import com.appthere.loki.kit.DockPanel
+import com.appthere.loki.kit.NumberChip
+import com.appthere.loki.kit.EngineClient
+import com.appthere.loki.kit.RailTool
 import com.composables.icons.lucide.AlignCenterHorizontal
 import com.composables.icons.lucide.Palette
 import com.composables.icons.lucide.PenLine
@@ -245,7 +245,7 @@ private val HEX = Regex("#[0-9a-fA-F]{6}")
  */
 private fun paintColour(label: String?): Color? = when {
     label == null || label == "None" -> null
-    else -> HEX.find(label)?.value?.let { app.loki.kit.parseHex(it) } ?: Color(0xFF808080)
+    else -> HEX.find(label)?.value?.let { com.appthere.loki.kit.parseHex(it) } ?: Color(0xFF808080)
 }
 
 private val NONE = JsonObject(emptyMap())
@@ -262,22 +262,22 @@ private fun PaintWells(state: JsonElement?, run: (String, JsonObject) -> Unit, w
     // Which paint the picker is open for: true the fill, false the stroke, null neither.
     var picking by androidx.compose.runtime.remember { androidx.compose.runtime.mutableStateOf<Boolean?>(null) }
     picking?.let { isFill ->
-        app.loki.kit.ColorPickerDialog(
+        com.appthere.loki.kit.ColorPickerDialog(
             if (isFill) "Fill" else "Stroke", if (isFill) fill else stroke, allowNone = true,
             onPick = { c ->
                 picking = null
-                run(if (isFill) "paint.setFill" else "paint.setStroke", buildJsonObject { if (c == null) put("none", true) else put("color", app.loki.kit.hexOf(c)) })
+                run(if (isFill) "paint.setFill" else "paint.setStroke", buildJsonObject { if (c == null) put("none", true) else put("color", com.appthere.loki.kit.hexOf(c)) })
             },
             onDismiss = { picking = null },
         )
     }
     val step = well * 0.55f
     Box(Modifier.size(well + step)) {
-        app.loki.kit.ColorWell(stroke, "Stroke: ${paint.str("stroke") ?: "None"}. Tap to change", Modifier.offset(step, step).size(well)) { picking = false }
-        app.loki.kit.ColorWell(fill, "Fill: ${paint.str("fill") ?: "None"}. Tap to change", Modifier.size(well)) { picking = true }
+        com.appthere.loki.kit.ColorWell(stroke, "Stroke: ${paint.str("stroke") ?: "None"}. Tap to change", Modifier.offset(step, step).size(well)) { picking = false }
+        com.appthere.loki.kit.ColorWell(fill, "Fill: ${paint.str("fill") ?: "None"}. Tap to change", Modifier.size(well)) { picking = true }
     }
     if (withButtons) {
-        val size = if (app.loki.kit.isTouchPlatform) 36.dp else 24.dp
+        val size = if (com.appthere.loki.kit.isTouchPlatform) 36.dp else 24.dp
         IconButton(onClick = { run("paint.default", NONE) }, modifier = Modifier.size(size)) { Icon(Lucide.RotateCcw, contentDescription = "Default fill and stroke", modifier = Modifier.size(14.dp)) }
         IconButton(onClick = { run("paint.swap", NONE) }, modifier = Modifier.size(size)) { Icon(Lucide.ArrowLeftRight, contentDescription = "Swap fill and stroke", modifier = Modifier.size(14.dp)) }
     }
@@ -297,7 +297,7 @@ fun OptionsBar(tool: String, tools: List<RailTool>, state: JsonElement?, run: (S
     val d = doc(state)
     val paint = d.obj()?.get("paint")?.obj()
     Row(
-        Modifier.fillMaxWidth().height(if (app.loki.kit.isTouchPlatform) 48.dp else 40.dp).horizontalScroll(rememberScrollState()).padding(horizontal = 8.dp),
+        Modifier.fillMaxWidth().height(if (com.appthere.loki.kit.isTouchPlatform) 48.dp else 40.dp).horizontalScroll(rememberScrollState()).padding(horizontal = 8.dp),
         verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         t?.icon?.let { Icon(it, contentDescription = null, modifier = Modifier.size(18.dp)) }
@@ -309,7 +309,7 @@ fun OptionsBar(tool: String, tools: List<RailTool>, state: JsonElement?, run: (S
             ChoiceChip("Cap", null, CAPS, { run("stroke.set", buildJsonObject { put("cap", it) }) })
             ChoiceChip("Corner", null, JOINS, { run("stroke.set", buildJsonObject { put("join", it) }) })
         }
-        app.loki.kit.ModifierChips()
+        com.appthere.loki.kit.ModifierChips()
         if (d.arr("selection").isNotEmpty()) {
             val opacity = state.obj()?.get("transparency.info").num("opacity")
             VerticalDivider(Modifier.height(24.dp))
@@ -321,7 +321,7 @@ fun OptionsBar(tool: String, tools: List<RailTool>, state: JsonElement?, run: (S
 /** Beside the tools, always in reach: the fill swatch over the stroke one (a tap on one changes it). */
 @Composable
 fun ToolFooter(state: JsonElement?, run: (String, JsonObject) -> Unit) {
-    Box(Modifier.padding(4.dp)) { PaintWells(state, run, if (app.loki.kit.isTouchPlatform) 28.dp else 24.dp, withButtons = false) }
+    Box(Modifier.padding(4.dp)) { PaintWells(state, run, if (com.appthere.loki.kit.isTouchPlatform) 28.dp else 24.dp, withButtons = false) }
 }
 
 @Composable
@@ -353,7 +353,7 @@ fun dockPanels(state: JsonElement?, revision: Int, run: (String, JsonObject) -> 
             val sel = d.arr("selection").size
             Column(m) {
             if (sel > 0) Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 4.dp, vertical = 4.dp)) {
-                for ((id, label, icon) in SELECTION_ACTIONS) IconButton(onClick = { run(id, NONE) }, modifier = Modifier.size(if (app.loki.kit.isTouchPlatform) 44.dp else 36.dp)) {
+                for ((id, label, icon) in SELECTION_ACTIONS) IconButton(onClick = { run(id, NONE) }, modifier = Modifier.size(if (com.appthere.loki.kit.isTouchPlatform) 44.dp else 36.dp)) {
                     Icon(icon, contentDescription = label, modifier = Modifier.size(18.dp))
                 }
             }
@@ -498,13 +498,13 @@ class CanvasTools {
     /** Bumped after each streamed batch, to re-render while a drag runs. */
     var live by androidx.compose.runtime.mutableIntStateOf(0)
         private set
-    var editing by androidx.compose.runtime.mutableStateOf<app.loki.kit.CanvasTextEdit?>(null)
+    var editing by androidx.compose.runtime.mutableStateOf<com.appthere.loki.kit.CanvasTextEdit?>(null)
     /** Nothing here marches. */
     val animating = false
     private var overlay by androidx.compose.runtime.mutableStateOf<JsonElement?>(null)
     /** The selection's box with handles for a finger (the Selection tool only), and the one being dragged. */
-    private var box by androidx.compose.runtime.mutableStateOf<app.loki.kit.TransformBox?>(null)
-    private var grab by androidx.compose.runtime.mutableStateOf<app.loki.kit.BoxGrab?>(null)
+    private var box by androidx.compose.runtime.mutableStateOf<com.appthere.loki.kit.TransformBox?>(null)
+    private var grab by androidx.compose.runtime.mutableStateOf<com.appthere.loki.kit.BoxGrab?>(null)
     /** From where a finger pressed a handle to the handle itself: added to every point of the drag, so the handle follows the finger. */
     private var grabOffset: androidx.compose.ui.geometry.Offset? = null
     private val pending = mutableListOf<JsonObject>()
@@ -513,19 +513,19 @@ class CanvasTools {
     private var hoverQueued: JsonObject? = null
     private var restoreTool: String? = null
     /** Where a freehand stroke's ink goes first: the display's front buffer where the platform has one (ArtSurface sets it). */
-    var ink: app.loki.kit.InkLayer = app.loki.kit.NoInkLayer
+    var ink: com.appthere.loki.kit.InkLayer = com.appthere.loki.kit.NoInkLayer
     /** True while committed ink waits for the engine's picture of the stroke; [inkCommits] counts strokes, to time a fallback clear. */
     var inkShown = false
     var inkCommits by androidx.compose.runtime.mutableIntStateOf(0)
         private set
-    private var lastInk: app.loki.kit.CanvasPoint? = null
+    private var lastInk: com.appthere.loki.kit.CanvasPoint? = null
     private var inking = false
 
     /** The tools that draw a freehand path, whose ink is worth drawing before the engine has the path. */
     private val freehand = setOf("pencil", "paintbrush", "blobBrush")
 
     /** The stroke's new pieces into the front buffer, in the colour and width the path will get. */
-    private fun inkTo(points: List<app.loki.kit.CanvasPoint>, ws: app.loki.kit.WorkspaceContext, view: app.loki.kit.CanvasView) {
+    private fun inkTo(points: List<com.appthere.loki.kit.CanvasPoint>, ws: com.appthere.loki.kit.WorkspaceContext, view: com.appthere.loki.kit.CanvasView) {
         if (!inking) return
         val paint = doc(ws.state).obj()?.get("paint")?.obj()
         val colour = hexColour(paint.str(if (ws.tool == "blobBrush") "fill" else "stroke")) ?: Color.Black
@@ -533,7 +533,7 @@ class CanvasTools {
         for (q in points) {
             val p = lastInk ?: q
             val a = view.toScreen(p.x, p.y); val b = view.toScreen(q.x, q.y)
-            ink.draw(app.loki.kit.InkSegment(a.x, a.y, b.x, b.y, if (penInk) width * q.pressure.coerceIn(0.3f, 1f) else width, colour))
+            ink.draw(com.appthere.loki.kit.InkSegment(a.x, a.y, b.x, b.y, if (penInk) width * q.pressure.coerceIn(0.3f, 1f) else width, colour))
             lastInk = q
         }
     }
@@ -542,17 +542,17 @@ class CanvasTools {
     fun pans(tool: String) = tool == "hand"
 
     /** A finger on a handle of the selection's box drags it, even where fingers otherwise only pan (a pen has been used). */
-    fun claims(tool: String, x: Double, y: Double, view: app.loki.kit.CanvasView): Boolean =
+    fun claims(tool: String, x: Double, y: Double, view: com.appthere.loki.kit.CanvasView): Boolean =
         tool == "selection" && box?.grabAt(androidx.compose.ui.geometry.Offset(x.toFloat(), y.toFloat()), view) != null
 
     /** The engine measures tolerances in screen pixels through the zoom. */
-    fun onZoom(ws: app.loki.kit.WorkspaceContext, zoom: Float) {
+    fun onZoom(ws: com.appthere.loki.kit.WorkspaceContext, zoom: Float) {
         ws.call("loki.viewport", buildJsonObject { put("zoom", zoom.toDouble()) }) {}
     }
 
-    fun onRevision(ws: app.loki.kit.WorkspaceContext, view: app.loki.kit.CanvasView) = readOverlay(ws)
+    fun onRevision(ws: com.appthere.loki.kit.WorkspaceContext, view: com.appthere.loki.kit.CanvasView) = readOverlay(ws)
 
-    private fun readOverlay(ws: app.loki.kit.WorkspaceContext) {
+    private fun readOverlay(ws: com.appthere.loki.kit.WorkspaceContext) {
         ws.call("loki.overlay", JsonObject(emptyMap())) { overlay = it }
         if (ws.tool == "selection") ws.call("loki.selectionBox", JsonObject(emptyMap())) { r ->
             val corners = r.obj()?.get("box")?.obj()?.get("corners") as? JsonArray
@@ -561,11 +561,11 @@ class CanvasTools {
                 val x = (a.getOrNull(0) as? JsonPrimitive)?.doubleOrNull ?: return@mapNotNull null
                 val y = (a.getOrNull(1) as? JsonPrimitive)?.doubleOrNull ?: return@mapNotNull null
                 androidx.compose.ui.geometry.Offset(x.toFloat(), y.toFloat())
-            }?.takeIf { it.size == 4 }?.let { app.loki.kit.TransformBox(it) }
+            }?.takeIf { it.size == 4 }?.let { com.appthere.loki.kit.TransformBox(it) }
         } else box = null
     }
 
-    fun commitText(ws: app.loki.kit.WorkspaceContext, edit: app.loki.kit.CanvasTextEdit, text: String) {
+    fun commitText(ws: com.appthere.loki.kit.WorkspaceContext, edit: com.appthere.loki.kit.CanvasTextEdit, text: String) {
         editing = null
         val id = edit.target.toLongOrNull()
         when {
@@ -576,10 +576,10 @@ class CanvasTools {
         }
     }
 
-    private fun event(kind: String, p: app.loki.kit.CanvasPoint, i: app.loki.kit.CanvasInput) = buildJsonObject {
+    private fun event(kind: String, p: com.appthere.loki.kit.CanvasPoint, i: com.appthere.loki.kit.CanvasInput) = buildJsonObject {
         val o = grabOffset
         put("kind", kind); put("x", p.x + (o?.x ?: 0f)); put("y", p.y + (o?.y ?: 0f))
-        if (i.device == app.loki.kit.InputDevice.Pen || i.device == app.loki.kit.InputDevice.Eraser) {
+        if (i.device == com.appthere.loki.kit.InputDevice.Pen || i.device == com.appthere.loki.kit.InputDevice.Eraser) {
             put("pressure", p.pressure.toDouble())
             p.tiltX?.let { put("tiltX", it.toDouble()) }
             p.tiltY?.let { put("tiltY", it.toDouble()) }
@@ -588,7 +588,7 @@ class CanvasTools {
         put("mods", buildJsonObject { put("shift", i.mods.shift); put("alt", i.mods.alt); put("cmd", i.mods.command) })
     }
 
-    private fun flush(ws: app.loki.kit.WorkspaceContext) {
+    private fun flush(ws: com.appthere.loki.kit.WorkspaceContext) {
         if (inFlight) return
         val batch = if (pending.isNotEmpty()) pending.toList().also { pending.clear() } else hoverQueued?.let { listOf(it) }.also { hoverQueued = null } ?: return
         inFlight = true
@@ -606,21 +606,21 @@ class CanvasTools {
         }
     }
 
-    fun onInput(i: app.loki.kit.CanvasInput, ws: app.loki.kit.WorkspaceContext, view: app.loki.kit.CanvasView) {
+    fun onInput(i: com.appthere.loki.kit.CanvasInput, ws: com.appthere.loki.kit.WorkspaceContext, view: com.appthere.loki.kit.CanvasView) {
         val p = i.points.lastOrNull() ?: return
-        if (ws.tool in POINT_TYPE && i.device != app.loki.kit.InputDevice.Eraser) {
-            if (i.phase == app.loki.kit.CanvasPhase.Up) {
+        if (ws.tool in POINT_TYPE && i.device != com.appthere.loki.kit.InputDevice.Eraser) {
+            if (i.phase == com.appthere.loki.kit.CanvasPhase.Up) {
                 val hit = typeAt(doc(ws.state), p.x, p.y)
-                if (hit == null) editing = app.loki.kit.CanvasTextEdit(p.x, p.y, "")
+                if (hit == null) editing = com.appthere.loki.kit.CanvasTextEdit(p.x, p.y, "")
                 else ws.call("engine.execute", buildJsonObject { put("command", "text.getRange"); put("params", buildJsonObject { put("id", hit) }) }) { r ->
                     val text = r.arr("runs").joinToString("") { it.str("text").orEmpty() }
-                    editing = app.loki.kit.CanvasTextEdit(p.x, p.y, text, hit.toString())
+                    editing = com.appthere.loki.kit.CanvasTextEdit(p.x, p.y, text, hit.toString())
                 }
             }
             return
         }
         // A press on a handle of the selection's box, which a finger can hit: sent to the engine as if the handle's own spot was pressed.
-        if (i.phase == app.loki.kit.CanvasPhase.Down && ws.tool == "selection" && i.device != app.loki.kit.InputDevice.Eraser) {
+        if (i.phase == com.appthere.loki.kit.CanvasPhase.Down && ws.tool == "selection" && i.device != com.appthere.loki.kit.InputDevice.Eraser) {
             val b = box
             val g = b?.grabAt(androidx.compose.ui.geometry.Offset(p.x.toFloat(), p.y.toFloat()), view)
             if (b != null && g != null) {
@@ -629,25 +629,25 @@ class CanvasTools {
             }
         }
         when (i.phase) {
-            app.loki.kit.CanvasPhase.Hover -> if (pending.isEmpty()) { hoverQueued = event("move", p, i); flush(ws) }
-            app.loki.kit.CanvasPhase.Down -> {
-                if (i.device == app.loki.kit.InputDevice.Eraser && ws.tool != "eraser") {
+            com.appthere.loki.kit.CanvasPhase.Hover -> if (pending.isEmpty()) { hoverQueued = event("move", p, i); flush(ws) }
+            com.appthere.loki.kit.CanvasPhase.Down -> {
+                if (i.device == com.appthere.loki.kit.InputDevice.Eraser && ws.tool != "eraser") {
                     restoreTool = ws.tool
                     ws.call("engine.execute", buildJsonObject { put("command", "tool.select"); put("params", buildJsonObject { put("tool", "eraser") }) }) {}
                 }
                 hoverQueued = null
                 inking = ink.active && restoreTool == null && ws.tool in freehand
-                penInk = i.device == app.loki.kit.InputDevice.Pen
+                penInk = i.device == com.appthere.loki.kit.InputDevice.Pen
                 lastInk = null; inkTo(i.points, ws, view)
                 pending += event("down", p, i); flush(ws)
             }
-            app.loki.kit.CanvasPhase.Drag -> { inkTo(i.points, ws, view); i.points.forEach { pending += event("drag", it, i) }; flush(ws) }
-            app.loki.kit.CanvasPhase.Up -> {
+            com.appthere.loki.kit.CanvasPhase.Drag -> { inkTo(i.points, ws, view); i.points.forEach { pending += event("drag", it, i) }; flush(ws) }
+            com.appthere.loki.kit.CanvasPhase.Up -> {
                 if (inking) { inkTo(i.points, ws, view); ink.commit(); inkShown = true; inkCommits++; inking = false }
                 pending += event("up", p, i); ending = true; flush(ws)
                 grab = null; grabOffset = null
             }
-            app.loki.kit.CanvasPhase.Cancel -> {
+            com.appthere.loki.kit.CanvasPhase.Cancel -> {
                 // Two fingers took over a one-finger drag: lift it where it is, so nothing is left half done.
                 if (inking) { ink.cancel(); inking = false }
                 pending += event("up", p, i); ending = true; flush(ws)
@@ -657,7 +657,7 @@ class CanvasTools {
     }
 
     /** The engine's overlay, drawn in screen space as the desktop draws it: selection marks, then the tool's feedback. */
-    fun androidx.compose.ui.graphics.drawscope.DrawScope.draw(view: app.loki.kit.CanvasView, ws: app.loki.kit.WorkspaceContext?, phase: Float) {
+    fun androidx.compose.ui.graphics.drawscope.DrawScope.draw(view: com.appthere.loki.kit.CanvasView, ws: com.appthere.loki.kit.WorkspaceContext?, phase: Float) {
         val accent = Color(0xFF4C9AFF)
         val handles = box
         if (handles != null) with(handles) { draw(view, accent, grab) }
@@ -677,7 +677,7 @@ class CanvasTools {
         }
         // The selected art: outline, anchors (filled when selected), handles under Direct Selection.
         for (sel in o.arr("selection")) {
-            sel.str("d")?.let { drawPath(app.loki.kit.svgPath(it, map), accent, style = androidx.compose.ui.graphics.drawscope.Stroke(1f)) }
+            sel.str("d")?.let { drawPath(com.appthere.loki.kit.svgPath(it, map), accent, style = androidx.compose.ui.graphics.drawscope.Stroke(1f)) }
             for (h in sel.arr("handles")) {
                 val a = pt(h.obj()?.get("a")) ?: continue; val b = pt(h.obj()?.get("b")) ?: continue
                 drawLine(accent, a, b, strokeWidth = 1f); drawCircle(accent, 3f, b)
@@ -694,7 +694,7 @@ class CanvasTools {
                     drawRect(accent, a, androidx.compose.ui.geometry.Size(b.x - a.x, b.y - a.y), style = androidx.compose.ui.graphics.drawscope.Stroke(1f, pathEffect = dash))
                 }
                 "path" -> t.str("d")?.let { d ->
-                    drawPath(app.loki.kit.svgPath(d, map), colour, style = androidx.compose.ui.graphics.drawscope.Stroke((t.num("width") ?: 1.0).toFloat(), pathEffect = if (t.bool("dashed") == true) dash else null))
+                    drawPath(com.appthere.loki.kit.svgPath(d, map), colour, style = androidx.compose.ui.graphics.drawscope.Stroke((t.num("width") ?: 1.0).toFloat(), pathEffect = if (t.bool("dashed") == true) dash else null))
                 }
                 "line", "gridLine" -> { val a = pt(t.obj()?.get("a")); val b = pt(t.obj()?.get("b")); if (a != null && b != null) drawLine(colour, a, b, strokeWidth = 1f, pathEffect = if (t.bool("dashed") == true) dash else null) }
                 "anchor" -> pt(t.obj()?.get("p"))?.let { square(it, (t.num("size") ?: 6.0).toFloat(), colour, t.bool("filled") == true) }
@@ -717,20 +717,20 @@ class CanvasTools {
 
 // The engine's Open, Save and Export are on no menu (the desktop's File menu runs them through its
 // own dialogs), so the app puts them in File itself.
-val APP_ACTIONS: List<app.loki.kit.RibbonItem> = listOf(
-    app.loki.kit.RibbonItem("app.open", "Open…", ""),
-    app.loki.kit.RibbonItem("app.save", "Save", ""),
-    app.loki.kit.RibbonItem("app.saveAs", "Save As…", ""),
-    app.loki.kit.RibbonItem("app.exportPng", "Export as PNG…", ""),
-    app.loki.kit.RibbonItem("app.exportSvg", "Export as SVG…", ""),
+val APP_ACTIONS: List<com.appthere.loki.kit.RibbonItem> = listOf(
+    com.appthere.loki.kit.RibbonItem("app.open", "Open…", ""),
+    com.appthere.loki.kit.RibbonItem("app.save", "Save", ""),
+    com.appthere.loki.kit.RibbonItem("app.saveAs", "Save As…", ""),
+    com.appthere.loki.kit.RibbonItem("app.exportPng", "Export as PNG…", ""),
+    com.appthere.loki.kit.RibbonItem("app.exportSvg", "Export as SVG…", ""),
 )
 val APP_ACTION_IDS: Set<String> = APP_ACTIONS.map { it.id }.toSet()
 
-fun withAppActions(tabs: List<app.loki.kit.RibbonTab>): List<app.loki.kit.RibbonTab> = app.loki.kit.addToFileMenu(tabs, APP_ACTIONS)
+fun withAppActions(tabs: List<com.appthere.loki.kit.RibbonTab>): List<com.appthere.loki.kit.RibbonTab> = com.appthere.loki.kit.addToFileMenu(tabs, APP_ACTIONS)
 
 private fun baseName(state: JsonElement?) = (doc(state).str("title") ?: "Untitled").substringBeforeLast('.').ifBlank { "Untitled" }
 
-suspend fun appAction(id: String, state: JsonElement?, io: app.loki.kit.FileIo) {
+suspend fun appAction(id: String, state: JsonElement?, io: com.appthere.loki.kit.FileIo) {
     val path = doc(state).str("path")
     suspend fun exec(command: String, params: JsonObject) = io.call("engine.execute", buildJsonObject { put("command", command); put("params", params) })
     suspend fun saveTo(p: String, command: String, params: JsonObject) {

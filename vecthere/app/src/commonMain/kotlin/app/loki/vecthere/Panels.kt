@@ -30,9 +30,9 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.unit.dp
-import app.loki.kit.ChoiceChip
-import app.loki.kit.NumberChip
-import app.loki.kit.isTouchPlatform
+import com.appthere.loki.kit.ChoiceChip
+import com.appthere.loki.kit.NumberChip
+import com.appthere.loki.kit.isTouchPlatform
 import com.composables.icons.lucide.AlignCenterHorizontal
 import com.composables.icons.lucide.AlignCenterVertical
 import com.composables.icons.lucide.AlignEndHorizontal

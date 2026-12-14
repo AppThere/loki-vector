@@ -97,6 +97,13 @@ fn overlay(inner: &mut Inner) -> Value {
             O::Marquee(r) => json!({"kind": "marquee", "rect": [r.x0, r.y0, r.x1, r.y1]}),
             O::SelectionMarquee { rect: r, .. } => json!({"kind": "marquee", "rect": [r.x0, r.y0, r.x1, r.y1]}),
             O::Path { path, color, width, dashed } => json!({"kind": "path", "d": path.to_svg(), "color": rgb(color), "width": width, "dashed": dashed}),
+            O::SharedPath { path, color, width, dash } => json!({"kind": "path", "d": path.to_svg(), "color": rgb(color), "width": width, "dashed": dash.is_some()}),
+            O::Outlines { paths, color, .. } => {
+                let d = paths.iter().map(|p| p.to_svg()).collect::<Vec<_>>().join(" ");
+                json!({"kind": "path", "d": d, "color": rgb(color), "width": 1.0, "dashed": false})
+            }
+            // Nothing is drawn for it: the desktop shows `text` as a tooltip while the pointer rests in the disc.
+            O::HoverText { center, radius, text } => json!({"kind": "hoverText", "p": pt(center), "radius": radius, "text": text}),
             O::Line { a, b, color, dashed } => json!({"kind": "line", "a": pt(a), "b": pt(b), "color": rgb(color), "dashed": dashed}),
             O::Anchor { p, color, filled, size } => json!({"kind": "anchor", "p": pt(p), "color": rgb(color), "filled": filled, "size": size}),
             O::CurvePoint { p, color, filled, size } => json!({"kind": "curvePoint", "p": pt(p), "color": rgb(color), "filled": filled, "size": size}),
@@ -107,14 +114,7 @@ fn overlay(inner: &mut Inner) -> Value {
             O::Highlight { quad, color } => json!({"kind": "highlight", "quad": quad.iter().map(|q| pt(*q)).collect::<Vec<_>>(), "color": format!("#{:02x}{:02x}{:02x}{:02x}", color[0], color[1], color[2], color[3])}),
             O::Swatch { p, color, selected } => json!({"kind": "swatch", "p": pt(p), "color": format!("#{:02x}{:02x}{:02x}{:02x}", color[0], color[1], color[2], color[3]), "selected": selected}),
             O::GridLine { a, b, color } => json!({"kind": "gridLine", "a": pt(a), "b": pt(b), "color": format!("#{:02x}{:02x}{:02x}{:02x}", color[0], color[1], color[2], color[3])}),
-            // The shared and many-object outlines reach the front end as the plain paths it draws.
-            O::SharedPath { path, color, width, dash } => json!({"kind": "path", "d": path.to_svg(), "color": rgb(color), "width": width, "dashed": dash.is_some()}),
-            O::Outlines { paths, color, .. } => {
-                let d = paths.iter().map(|p| p.to_svg()).collect::<Vec<_>>().join(" ");
-                json!({"kind": "path", "d": d, "color": rgb(color), "width": 1.0, "dashed": false})
-            }
             O::GridSnapGuide { a, b, color } => json!({"kind": "line", "a": pt(a), "b": pt(b), "color": rgb(color), "dashed": true}),
-            O::HoverText { .. } => Value::Null,
         })
         .collect();
     let mut selection = Vec::new();
